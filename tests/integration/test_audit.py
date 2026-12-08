@@ -33,6 +33,7 @@ AUDIT_COLUMNS = [
     "prompt_tokens",
     "completion_tokens",
     "streamed",
+    "cost_usd",
 ]
 
 
@@ -152,6 +153,7 @@ async def test_audit_privacy_csv_filters_and_admin_auth(client, admin_token):
                     prompt_tokens=1,
                     completion_tokens=1,
                     streamed=False,
+                    cost_usd=None,
                 )
                 for index in range(205)
             ]

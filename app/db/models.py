@@ -1,6 +1,7 @@
 """SQLAlchemy models for teams and gateway API keys."""
 
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -9,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -28,6 +30,7 @@ class Team(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     rpm: Mapped[int] = mapped_column(Integer, nullable=False)
     burst: Mapped[int] = mapped_column(Integer, nullable=False)
+    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -80,3 +83,4 @@ class AuditEventRecord(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
     streamed: Mapped[bool] = mapped_column(nullable=False)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))

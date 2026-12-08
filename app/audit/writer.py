@@ -146,6 +146,7 @@ class AuditWriter:
                         prompt_tokens=event.prompt_tokens,
                         completion_tokens=event.completion_tokens,
                         streamed=event.streamed,
+                        cost_usd=event.cost_usd,
                     )
                     for event in events
                 ]
