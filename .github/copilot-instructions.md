@@ -5,9 +5,10 @@ It redacts PII, routes by sensitivity, fails over safely, rate-limits teams, and
 It is an MVP demonstrating regulated-gateway fundamentals, not a production-certified compliance product.
 
 ## Run, test, lint
-- Run: TODO — define the command when the application and compose setup exist.
-- Test: TODO — define the command when the test suite exists.
-- Lint: TODO — define the command when project tooling exists (Ruff is required).
+- Run (PowerShell): `docker compose up --build -d`; check with `Invoke-RestMethod http://localhost:8000/health/ready`.
+- Test (PowerShell): `.\.venv\Scripts\Activate.ps1; pytest`.
+- Lint (PowerShell): `.\.venv\Scripts\Activate.ps1; ruff check .`.
+- Install (PowerShell): `python -m venv .venv; .\.venv\Scripts\Activate.ps1; python -m pip install -e ".[dev]"`.
 
 ## Request pipeline
 1. Request ID and API-key authentication.

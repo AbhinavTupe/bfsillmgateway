@@ -1,0 +1,38 @@
+"""FastAPI application factory and process entry point."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from redis.asyncio import Redis
+
+from app.api.health import router as health_router
+from app.config import get_settings
+from app.db.session import engine
+from app.logging_setup import configure_logging
+from app.middleware import RequestIdMiddleware
+
+
+def create_app() -> FastAPI:
+    """Build the app so tests can create an isolated instance."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        try:
+            yield
+        finally:
+            try:
+                await app.state.redis.aclose()
+            finally:
+                await engine.dispose()
+
+    app = FastAPI(title="BFSI LLM Gateway", lifespan=lifespan)
+    app.add_middleware(RequestIdMiddleware)
+    app.include_router(health_router, prefix="/health", tags=["health"])
+    return app
+
+
+app = create_app()
