@@ -6,7 +6,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from redis.asyncio import Redis
 
+from app.api.admin import router as admin_router
+from app.api.chat import router as chat_router
 from app.api.health import router as health_router
+from app.api.mock_control import router as mock_control_router
 from app.config import get_settings
 from app.db.session import engine
 from app.logging_setup import configure_logging
@@ -32,6 +35,9 @@ def create_app() -> FastAPI:
     app = FastAPI(title="BFSI LLM Gateway", lifespan=lifespan)
     app.add_middleware(RequestIdMiddleware)
     app.include_router(health_router, prefix="/health", tags=["health"])
+    app.include_router(chat_router, prefix="/v1", tags=["chat"])
+    app.include_router(admin_router, prefix="/admin", tags=["admin"])
+    app.include_router(mock_control_router, tags=["mock"])
     return app
 
 
