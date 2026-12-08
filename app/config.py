@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5433/gateway"
     redis_url: str = "redis://localhost:6380/0"
     log_level: str = "INFO"
+    environment: str = "production"
+    admin_token: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

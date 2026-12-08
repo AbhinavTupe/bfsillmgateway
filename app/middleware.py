@@ -21,6 +21,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         request_id = request.headers.get("X-Request-ID")
         if request_id is None:
             request_id = str(uuid4())
+        request.state.request_id = request_id
         token = request_id_context.set(request_id)
         try:
             response = await call_next(request)

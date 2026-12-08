@@ -16,6 +16,7 @@ dependencies = [
     "redis>=5.0",
     "httpx>=0.27",
     "python-json-logger>=3.0",
+    "alembic>=1.13",
 ]
 
 [project.optional-dependencies]
@@ -39,3 +40,5 @@ select = ["E", "F", "I", "UP"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not integration'"
+markers = ["integration: tests requiring a migrated Postgres database"]
