@@ -101,3 +101,22 @@ docker compose down
 Integration tests require a migrated Postgres database at `DATABASE_URL`; unit tests run
 without Docker. Settings can be overridden with environment variables; `.env.example`
 shows the local defaults. `ENVIRONMENT=dev` enables the development-only mock-control route.
+
+## PII detector corpus results
+
+The deterministic synthetic corpus has 25 positive and 25 negative examples per type. Results
+below are measured only on these examples by `pytest tests/unit/test_pii.py -q -s`; the test
+asserts that every listed positive is detected.
+
+| Type | n+ | n- | Precision | Recall |
+|---|---:|---:|---:|---:|
+| PAN | 25 | 25 | 100% | 100% |
+| Aadhaar | 25 | 25 | 100% | 100% |
+| Card | 25 | 25 | 100% | 100% |
+| Account | 25 | 25 | 100% | 100% |
+| IFSC | 25 | 25 | 100% | 100% |
+| Phone | 25 | 25 | 100% | 100% |
+| Email | 25 | 25 | 100% | 100% |
+
+These are corpus measurements, not a production accuracy guarantee. See [docs/pii.md](docs/pii.md)
+for detection rules and limitations.
