@@ -2,15 +2,18 @@
 
 import json
 import time
+from collections import Counter
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import AuthenticatedTeam, require_team_key
+from app.audit import AuditEvent, AuditUnavailableError
 from app.core.pii.redactor import PIIError, redact
 from app.core.routing.classify import classify
 from app.core.routing.router import Sensitivity, eligible_providers
@@ -34,11 +37,22 @@ def _invalid_request(request: Request, message: str) -> JSONResponse:
     return JSONResponse(status_code=400, content=body.model_dump())
 
 
+def _audit_unavailable(request: Request) -> JSONResponse:
+    body = error_response(
+        message="Audit logging is unavailable",
+        error_type="audit_unavailable",
+        code="audit_unavailable",
+        request_id=request.state.request_id,
+    )
+    return JSONResponse(status_code=503, content=body.model_dump())
+
+
 @router.post("/chat/completions")
 async def create_chat_completion(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
+    started = time.perf_counter()
     try:
         raw_body = await request.body()
         payload = json.loads(raw_body)
@@ -51,98 +65,134 @@ async def create_chat_completion(
     if body.model not in _MODEL_ALIASES:
         return _invalid_request(request, "Unknown model alias")
 
-    # Validate the body before authentication so malformed requests are rejected first.
-    await require_team_key(request, session)
-    messages = [message.model_dump() for message in body.messages]
     try:
-        redaction = redact(messages)
-    except PIIError:
-        body = error_response(
-            message="The compliance check could not be completed",
-            error_type="compliance_check_failed",
-            code="compliance_check_failed",
-            request_id=request.state.request_id,
-        )
-        return JSONResponse(status_code=503, content=body.model_dump())
-
-    hint_value = request.headers.get("x-gateway-sensitivity", "").strip().lower()
+        team = await require_team_key(request, session)
+    except (SQLAlchemyError, OSError):
+        return _audit_unavailable(request)
+    audit_event = AuditEvent(
+        request_id=request.state.request_id,
+        team_id=team.id,
+        key_prefix=team.key_prefix,
+        model_alias=body.model,
+    )
+    writer = request.app.state.audit_writer
     try:
-        client_hint = Sensitivity(hint_value) if hint_value else None
-    except ValueError:
-        client_hint = None
+        reservation = writer.reserve(audit_event)
+    except AuditUnavailableError:
+        return _audit_unavailable(request)
 
     try:
-        sensitivity = classify(redaction, injection_flagged=False, client_hint=client_hint)
-    except (TypeError, ValueError):
-        body = error_response(
-            message="The compliance check could not be completed",
-            error_type="compliance_check_failed",
-            code="compliance_check_failed",
-            request_id=request.state.request_id,
-        )
-        return JSONResponse(status_code=503, content=body.model_dump())
+        messages = [message.model_dump() for message in body.messages]
+        try:
+            redaction = redact(messages)
+        except PIIError:
+            audit_event.status_code = 503
+            audit_event.error_code = "compliance_check_failed"
+            body = error_response(
+                message="The compliance check could not be completed",
+                error_type="compliance_check_failed",
+                code="compliance_check_failed",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(status_code=503, content=body.model_dump())
 
-    eligible = eligible_providers(sensitivity, registry)
-    if not eligible or not await eligible[0].healthy():
-        body = error_response(
-            message="No eligible provider is available",
-            error_type="no_eligible_provider",
-            code="no_eligible_provider",
+        audit_event.redaction_count = redaction.count
+        audit_event.redaction_types = dict(Counter(finding.type for finding in redaction.findings))
+
+        hint_value = request.headers.get("x-gateway-sensitivity", "").strip().lower()
+        try:
+            client_hint = Sensitivity(hint_value) if hint_value else None
+        except ValueError:
+            client_hint = None
+
+        try:
+            sensitivity = classify(redaction, injection_flagged=False, client_hint=client_hint)
+        except (TypeError, ValueError):
+            audit_event.status_code = 503
+            audit_event.error_code = "compliance_check_failed"
+            body = error_response(
+                message="The compliance check could not be completed",
+                error_type="compliance_check_failed",
+                code="compliance_check_failed",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(status_code=503, content=body.model_dump())
+
+        audit_event.sensitivity = sensitivity.value.upper()
+        eligible = eligible_providers(sensitivity, registry)
+        if not eligible or not await eligible[0].healthy():
+            audit_event.status_code = 503
+            audit_event.error_code = "no_eligible_provider"
+            body = error_response(
+                message="No eligible provider is available",
+                error_type="no_eligible_provider",
+                code="no_eligible_provider",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(
+                status_code=503,
+                content=body.model_dump(),
+                headers={
+                    "X-Gateway-Sensitivity": sensitivity.value.upper(),
+                    "X-Gateway-Redactions": str(redaction.count),
+                },
+            )
+        provider = eligible[0]
+        audit_event.provider = provider.name
+        chat_request = ChatRequest(
+            messages=redaction.messages,
+            model_alias=body.model,
+            max_tokens=body.max_tokens,
+            temperature=body.temperature,
+            stream=False,
             request_id=request.state.request_id,
         )
+        try:
+            result = await provider.complete(chat_request)
+        except ProviderError:
+            audit_event.status_code = 502
+            audit_event.error_code = "upstream_error"
+            body = error_response(
+                message="The upstream provider failed",
+                error_type="upstream_error",
+                code="upstream_error",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(status_code=502, content=body.model_dump())
+
+        audit_event.status_code = 200
+        audit_event.error_code = None
+        audit_event.provider = result.provider
+        audit_event.prompt_tokens = result.prompt_tokens
+        audit_event.completion_tokens = result.completion_tokens
         return JSONResponse(
-            status_code=503,
-            content=body.model_dump(),
+            content={
+                "id": f"chatcmpl-{uuid4().hex}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": body.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": result.text},
+                        "finish_reason": result.finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": result.prompt_tokens,
+                    "completion_tokens": result.completion_tokens,
+                    "total_tokens": result.prompt_tokens + result.completion_tokens,
+                },
+            },
             headers={
+                "X-Gateway-Provider": result.provider,
                 "X-Gateway-Sensitivity": sensitivity.value.upper(),
                 "X-Gateway-Redactions": str(redaction.count),
             },
         )
-    provider = eligible[0]
-    chat_request = ChatRequest(
-        messages=redaction.messages,
-        model_alias=body.model,
-        max_tokens=body.max_tokens,
-        temperature=body.temperature,
-        stream=False,
-        request_id=request.state.request_id,
-    )
-    try:
-        result = await provider.complete(chat_request)
-    except ProviderError:
-        body = error_response(
-            message="The upstream provider failed",
-            error_type="upstream_error",
-            code="upstream_error",
-            request_id=request.state.request_id,
-        )
-        return JSONResponse(status_code=502, content=body.model_dump())
-
-    return JSONResponse(
-        content={
-            "id": f"chatcmpl-{uuid4().hex}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": body.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": result.text},
-                    "finish_reason": result.finish_reason,
-                }
-            ],
-            "usage": {
-                "prompt_tokens": result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
-                "total_tokens": result.prompt_tokens + result.completion_tokens,
-            },
-        },
-        headers={
-            "X-Gateway-Provider": result.provider,
-            "X-Gateway-Sensitivity": sensitivity.value.upper(),
-            "X-Gateway-Redactions": str(redaction.count),
-        },
-    )
+    finally:
+        audit_event.latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+        writer.complete(reservation)
 
 
 @router.get("/models")

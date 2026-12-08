@@ -83,6 +83,21 @@ def eligible_providers(
 approved. The chat endpoint currently checks health and calls only the first eligible provider;
 it does not retry or fall back.
 
+## Audit logging
+
+`app.audit.AuditEvent` contains metadata only: event ID/time, request and team IDs, API-key
+prefix, model alias, provider, sensitivity, redaction counts by type, final status/error code,
+latency, token counts, and streaming state. It deliberately has no prompt, response, or matched
+PII fields. `AuditWriter.reserve(event)` reserves bounded capacity after authentication and
+before routing/provider calls; `complete(reservation)` queues the finalized event. The writer
+persists asynchronously in batches and stops after a failed batch, causing subsequent chat
+requests to fail closed with `503 audit_unavailable`.
+
+Admins use `GET /admin/audit` for paginated JSON and `GET /admin/audit/export.csv` for a
+chunked CSV export. Both accept `team_id`, `from`, `to`, `sensitivity`, `limit` (maximum 1000),
+and `offset`; CSV exports all matching rows unless `limit` is supplied. Admin routes require
+the admin bearer token and never accept team API keys.
+
 ## `core/ratelimit/token_bucket.py` (Contributor B)
 
 ```python

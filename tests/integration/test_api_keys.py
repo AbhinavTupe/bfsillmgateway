@@ -154,6 +154,12 @@ async def test_migration_indexes_are_present():
         indexes = await connection.run_sync(
             lambda sync_connection: inspect(sync_connection).get_indexes("api_keys")
         )
+        audit_indexes = await connection.run_sync(
+            lambda sync_connection: inspect(sync_connection).get_indexes("audit_events")
+        )
+        audit_columns = await connection.run_sync(
+            lambda sync_connection: inspect(sync_connection).get_columns("audit_events")
+        )
         constraints = await connection.run_sync(
             lambda sync_connection: inspect(sync_connection).get_unique_constraints(
                 "api_keys"
@@ -164,3 +170,26 @@ async def test_migration_indexes_are_present():
     constraint_names = {constraint["name"] for constraint in constraints}
     assert {"ix_api_keys_team_id", "ix_api_keys_prefix"} <= index_names
     assert "uq_api_keys_key_hash" in constraint_names
+    assert {
+        "ix_audit_events_created_at",
+        "ix_audit_events_team_created_at",
+    } <= {index["name"] for index in audit_indexes}
+    assert {
+        "id",
+        "created_at",
+        "request_id",
+        "team_id",
+        "key_prefix",
+        "model_alias",
+        "provider",
+        "sensitivity",
+        "redaction_count",
+        "redaction_types",
+        "status_code",
+        "error_code",
+        "latency_ms",
+        "prompt_tokens",
+        "completion_tokens",
+        "streamed",
+    } == {column["name"] for column in audit_columns}
+    await engine.dispose()

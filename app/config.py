@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     environment: str = "production"
     admin_token: str = ""
+    audit_queue_size: int = 1000
+    audit_batch_size: int = 100
+    audit_flush_interval_seconds: float = 1.0
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
