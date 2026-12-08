@@ -1,7 +1,8 @@
 # Contributor interfaces
 
-**To be agreed by both contributors.** These signatures are copied from spec section 18 and are
-proposals, not implemented application code.
+The provider interface below is implemented from spec section 18. Streaming remains part of the
+provider contract but is not exposed by the current chat endpoint. The remaining contracts are
+proposals and are outside this task.
 
 ## `providers/base.py` (Contributor A)
 
