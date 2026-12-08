@@ -20,6 +20,7 @@ from app.services.keys import find_active_key
 class AuthenticatedTeam:
     id: UUID
     name: str
+    key_prefix: str = ""
 
 
 def _bearer_token(request: Request) -> str:
@@ -70,4 +71,4 @@ async def require_team_key(
     team: Team | None = await teams.get_by_id(session, api_key.team_id)
     if team is None:
         _raise_authentication_error(admin=False)
-    return AuthenticatedTeam(id=team.id, name=team.name)
+    return AuthenticatedTeam(id=team.id, name=team.name, key_prefix=api_key.prefix)

@@ -11,8 +11,9 @@ from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.health import router as health_router
 from app.api.mock_control import router as mock_control_router
+from app.audit import AuditWriter
 from app.config import get_settings
-from app.db.session import engine
+from app.db.session import async_session, engine
 from app.logging_setup import configure_logging
 from app.middleware import RequestIdMiddleware
 from app.schemas.errors import AuthenticationError, error_response
@@ -27,14 +28,24 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
         try:
+            await app.state.audit_writer.start()
             yield
         finally:
             try:
-                await app.state.redis.aclose()
+                await app.state.audit_writer.stop()
             finally:
-                await engine.dispose()
+                try:
+                    await app.state.redis.aclose()
+                finally:
+                    await engine.dispose()
 
     app = FastAPI(title="BFSI LLM Gateway", lifespan=lifespan)
+    app.state.audit_writer = AuditWriter(
+        async_session,
+        queue_size=settings.audit_queue_size,
+        batch_size=settings.audit_batch_size,
+        flush_interval_seconds=settings.audit_flush_interval_seconds,
+    )
     app.add_middleware(RequestIdMiddleware)
 
     @app.exception_handler(AuthenticationError)

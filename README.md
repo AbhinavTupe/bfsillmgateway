@@ -115,6 +115,31 @@ finally {
 The response includes `X-Gateway-Sensitivity: SENSITIVE` and `X-Gateway-Redactions: 1`.
 Prompt and response text are not written to gateway logs.
 
+## Audit log
+
+Every authenticated chat request gets a metadata-only audit event, including compliance,
+routing, and provider failures. The event includes its UTC timestamp, request and team IDs,
+API-key prefix, model alias, provider, sensitivity, redaction counts by type, HTTP status and
+error code, latency, token counts, and streaming flag. Admins can list events with
+`GET /admin/audit` or download a tenant-filtered CSV from
+`GET /admin/audit/export.csv`; both endpoints accept `team_id`, `from`, `to`, `sensitivity`,
+`limit`, and `offset`. JSON defaults to 100 rows; CSV exports all matching rows unless an
+optional `limit` (maximum 1000) and `offset` are supplied.
+
+```powershell
+$auditFile = Join-Path $env:TEMP "gateway-audit.csv"
+curl.exe -sS -G "http://localhost:8000/admin/audit/export.csv" `
+  -H "Authorization: Bearer $env:ADMIN_TOKEN" `
+  --data-urlencode "team_id=$($team.id)" `
+  --output $auditFile
+```
+
+Audit storage and CSV never include prompt or response text, redacted content, raw PII,
+matched values, API keys, or provider secrets. CSV string cells are escaped against formula
+injection. Audit writes are batched asynchronously; events queued but not yet committed may be
+lost if the process crashes. If the bounded queue fills or a database flush fails, new chat
+requests fail closed with `503 audit_unavailable` before contacting a provider.
+
 ## Test and lint (PowerShell)
 
 ```powershell

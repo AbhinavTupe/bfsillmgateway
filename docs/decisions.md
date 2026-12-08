@@ -32,6 +32,7 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 22 | Audit unavailable | Reject requests when audit cannot be written; defer a local spool | Serve without audit or add an MVP spool | No audit means no service; keep the MVP smaller |
 | 23 | Budget unit | USD using a static price table | Token-only budget | Match the MVP's cost-estimation and monthly-budget requirements |
 | 24 | Real-provider tests | CI uses mocks only; real-provider runs are manual and opt-in | Paid real-provider calls in CI | Keep CI deterministic and avoid paid calls |
+| 25 | Audit batching defaults | Queue 1000 events; batch 100; flush at 1 second | Unbounded queue or per-request writes | Bound memory and keep audit latency low while making load behavior configurable |
 
 ## Resolved questions (from spec section 21)
 

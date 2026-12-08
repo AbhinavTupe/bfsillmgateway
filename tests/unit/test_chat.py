@@ -10,11 +10,13 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api import chat as chat_api
 from app.api.auth import AuthenticatedTeam, require_team_key
+from app.audit import AuditEvent, AuditUnavailableError
+from app.audit.writer import AuditReservation
 from app.config import get_settings
 from app.core.pii.redactor import PIIError
 from app.core.pii.validators import verhoeff_check_digit
 from app.main import create_app
-from app.providers.base import ChatRequest, ChatResult
+from app.providers.base import ChatRequest, ChatResult, ProviderError
 from app.providers.mock import set_mock_settings
 from app.providers.registry import ProviderRegistry
 
@@ -53,6 +55,27 @@ class CapturingProvider:
         return self._healthy
 
 
+class MemoryAuditWriter:
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+        self.full = False
+        self.failed = False
+
+    def reserve(self, event: AuditEvent) -> AuditReservation:
+        if self.full or self.failed:
+            raise AuditUnavailableError
+        return AuditReservation(event)
+
+    def complete(self, reservation: AuditReservation) -> None:
+        self.events.append(reservation.event)
+
+    async def start(self) -> None:
+        return
+
+    async def stop(self) -> None:
+        return
+
+
 def _install_capturing_providers(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -80,6 +103,8 @@ async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncCli
     get_settings.cache_clear()
     set_mock_settings(latency_ms=0, error_rate=0, down=False)
     app = create_app()
+    audit_writer = MemoryAuditWriter()
+    app.state.audit_writer = audit_writer
 
     async def authenticated_team() -> AuthenticatedTeam:
         return AuthenticatedTeam(id=uuid4(), name="unit-test")
@@ -93,6 +118,7 @@ async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncCli
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
+            client.audit_writer = audit_writer
             yield client
     app.dependency_overrides.clear()
     set_mock_settings(latency_ms=0, error_rate=0, down=False)
@@ -158,6 +184,15 @@ async def test_pii_is_redacted_before_provider_response_and_logs(
     assert len(local.requests) == 1
     assert response.headers["X-Gateway-Sensitivity"] == "SENSITIVE"
     assert response.headers["X-Gateway-Redactions"] == "3"
+    event = chat_client.audit_writer.events[-1]
+    assert event.sensitivity == "SENSITIVE"
+    assert event.redaction_types == {"PAN": 1, "AADHAAR": 1, "CARD": 1}
+    assert event.provider == "mock-local"
+    stored_event = repr(event)
+    assert all(value not in stored_event for value in raw_values)
+    assert "[PAN_1]" not in stored_event
+    assert "[AADHAAR_1]" not in stored_event
+    assert "[CARD_1]" not in stored_event
 
 
 async def test_pii_request_uses_only_local_provider(
@@ -203,6 +238,9 @@ async def test_sensitive_request_does_not_fall_back_to_cloud(
     assert response.json()["error"]["code"] == "no_eligible_provider"
     assert cloud.requests == []
     assert local.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 503
+    assert event.error_code == "no_eligible_provider"
 
 
 async def test_non_pii_request_uses_cloud_provider(
@@ -221,6 +259,32 @@ async def test_non_pii_request_uses_cloud_provider(
     assert len(cloud.requests) == 1
     assert local.requests == []
     assert response.headers["X-Gateway-Sensitivity"] == "STANDARD"
+
+
+async def test_provider_error_is_audited_with_final_status(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    async def fail_provider(_request: ChatRequest) -> ChatResult:
+        raise ProviderError("upstream failure")
+
+    monkeypatch.setattr(cloud, "complete", fail_provider)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+    assert local.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.provider == "mock-cloud"
+    assert event.status_code == 502
+    assert event.error_code == "upstream_error"
 
 
 async def test_sensitive_client_hint_uses_local_provider(
@@ -282,6 +346,7 @@ async def test_redaction_failure_fails_closed_before_provider_call(
     assert response.json()["error"]["code"] == "compliance_check_failed"
     assert cloud.requests == []
     assert local.requests == []
+    assert chat_client.audit_writer.events[-1].error_code == "compliance_check_failed"
 
 
 async def test_streaming_is_rejected_with_openai_error(chat_client) -> None:
@@ -370,6 +435,67 @@ async def test_mock_latency_setting_is_applied(chat_client) -> None:
     assert control.status_code == 200
     assert response.status_code == 200
     assert elapsed >= 0.035
+
+
+async def test_full_audit_queue_rejects_before_provider_call(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    chat_client.audit_writer.full = True
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "audit_unavailable"
+    assert cloud.requests == []
+    assert local.requests == []
+
+
+async def test_failed_audit_flush_rejects_before_provider_call(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    chat_client.audit_writer.failed = True
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "audit_unavailable"
+    assert cloud.requests == []
+    assert local.requests == []
+
+
+async def test_auth_database_outage_returns_audit_unavailable_before_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    async def database_unavailable(_request, _session):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(chat_api, "require_team_key", database_unavailable)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "audit_unavailable"
+    assert cloud.requests == []
+    assert local.requests == []
 
 
 async def test_chat_rejects_missing_and_wrong_keys(monkeypatch: pytest.MonkeyPatch) -> None:
