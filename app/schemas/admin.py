@@ -27,6 +27,3 @@ class CreateApiKeyResponse(BaseModel):
     created_at: datetime
 
 
-class WhoAmIResponse(BaseModel):
-    id: UUID
-    name: str

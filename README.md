@@ -17,7 +17,7 @@ docker compose down
 Postgres is published on port 5433 and Redis on port 6380. The ready endpoint checks both
 dependencies; the live endpoint only reports that the app process is responding.
 
-## Create, use, and revoke a team key (PowerShell)
+## Create a team key and call chat completions (PowerShell)
 
 The key response is assigned to a variable so its plaintext is not printed to the console.
 The database stores only the key hash and lookup prefix.
@@ -25,6 +25,7 @@ The database stores only the key hash and lookup prefix.
 ```powershell
 $base = "http://localhost:8000"
 $teamBodyFile = Join-Path $env:TEMP ("gateway-team-" + [guid]::NewGuid().ToString("N") + ".json")
+$chatBodyFile = Join-Path $env:TEMP ("gateway-chat-" + [guid]::NewGuid().ToString("N") + ".json")
 $teamBody = @{ name = "demo-team"; rpm = 60; burst = 120 } | ConvertTo-Json -Compress
 [System.IO.File]::WriteAllText(
   $teamBodyFile,
@@ -41,23 +42,47 @@ try {
   $issued = curl.exe -sS -X POST "$base/admin/teams/$($team.id)/keys" `
     -H "Authorization: Bearer $env:ADMIN_TOKEN" | ConvertFrom-Json
 
-  curl.exe -sS "$base/v1/whoami" `
-    -H "Authorization: Bearer $($issued.key)"
+  $chatBody = @{
+    model = "default"
+    messages = @(@{ role = "user"; content = "Say hello from the mock provider." })
+  } | ConvertTo-Json -Depth 5 -Compress
+  [System.IO.File]::WriteAllText(
+    $chatBodyFile,
+    $chatBody,
+    (New-Object System.Text.UTF8Encoding -ArgumentList $false)
+  )
 
-  curl.exe -sS -o NUL -X DELETE "$base/admin/keys/$($issued.id)" `
-    -H "Authorization: Bearer $env:ADMIN_TOKEN"
-
-  $denied = curl.exe -sS "$base/v1/whoami" `
-    -H "Authorization: Bearer $($issued.key)"
-  $denied
+  curl.exe -sS -X POST "$base/v1/chat/completions" `
+    -H "Authorization: Bearer $($issued.key)" `
+    -H "Content-Type: application/json" `
+    --data-binary "@$chatBodyFile"
 }
 finally {
-  Remove-Item -LiteralPath $teamBodyFile -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $teamBodyFile, $chatBodyFile -ErrorAction SilentlyContinue
 }
 ```
 
-The final request returns 401 with an OpenAI-style `invalid_api_key` error. Do not write
-the issued key or admin token to logs, shell output, or source control.
+The chat response is an OpenAI-shaped completion from `mock-cloud`. JSON is sent through a
+temporary file because inline JSON quoting is fragile in Windows PowerShell. Keep the issued
+key and admin token out of logs and source control.
+
+The official OpenAI Python SDK can target the gateway by setting `base_url`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    api_key="YOUR_GATEWAY_KEY",
+    base_url="http://localhost:8000/v1",
+)
+response = client.chat.completions.create(
+    model="default",
+    messages=[{"role": "user", "content": "Say hello."}],
+)
+print(response.choices[0].message.content)
+```
+
+Install the SDK separately if using this example; it is not a gateway dependency.
 
 ## Test and lint (PowerShell)
 

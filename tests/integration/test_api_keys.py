@@ -34,19 +34,21 @@ async def _create_key(client, admin_token: str, team_id: str) -> dict:
     return response.json()
 
 
-async def test_key_creation_authentication_and_revocation(client, admin_token, caplog):
+async def test_key_creation_chat_authentication_and_revocation(client, admin_token, caplog):
     team = await _create_team(client, admin_token, "lifecycle")
 
     with caplog.at_level(logging.INFO):
         created_key = await _create_key(client, admin_token, team["id"])
         key_value = created_key["key"]
 
-        whoami = await client.get(
-            "/v1/whoami", headers={"Authorization": f"Bearer {key_value}"}
+        chat = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key_value}"},
+            json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
         )
 
-    assert whoami.status_code == 200
-    assert whoami.json() == {"id": team["id"], "name": team["name"]}
+    assert chat.status_code == 200
+    assert chat.json()["choices"][0]["message"]["content"] == "Mock response: hello"
     assert key_value not in caplog.text
     assert admin_token not in caplog.text
 
@@ -64,8 +66,10 @@ async def test_key_creation_authentication_and_revocation(client, admin_token, c
     )
     assert revoked.status_code == 204
 
-    unauthorized = await client.get(
-        "/v1/whoami", headers={"Authorization": f"Bearer {key_value}"}
+    unauthorized = await client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key_value}"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
     )
     assert unauthorized.status_code == 401
     assert unauthorized.json()["error"] == {
@@ -78,7 +82,11 @@ async def test_key_creation_authentication_and_revocation(client, admin_token, c
 
 async def test_missing_and_wrong_keys_return_openai_style_401(client):
     for headers in ({}, {"Authorization": "Bearer not-a-gateway-key"}):
-        response = await client.get("/v1/whoami", headers=headers)
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+        )
         assert response.status_code == 401
         assert response.json()["error"]["type"] == "invalid_api_key"
         assert response.json()["error"]["request_id"] == response.headers["X-Request-ID"]
@@ -90,8 +98,10 @@ async def test_admin_and_team_credentials_are_not_interchangeable(
     team = await _create_team(client, admin_token, "cross-auth")
     key = await _create_key(client, admin_token, team["id"])
 
-    admin_attempt = await client.get(
-        "/v1/whoami", headers={"Authorization": f"Bearer {admin_token}"}
+    admin_attempt = await client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
     )
     team_attempt = await client.post(
         "/admin/teams",
@@ -138,16 +148,6 @@ async def test_team_key_cannot_revoke_or_see_another_teams_key(
         stored_b_key = await api_keys.get_by_id(session, UUID(key_b["id"]))
         assert stored_b_key is not None
         assert stored_b_key.revoked_at is None
-
-    team_a_identity = await client.get(
-        "/v1/whoami", headers={"Authorization": f"Bearer {key_a['key']}"}
-    )
-    team_b_identity = await client.get(
-        "/v1/whoami", headers={"Authorization": f"Bearer {key_b['key']}"}
-    )
-    assert team_a_identity.json() == {"id": team_a["id"], "name": team_a["name"]}
-    assert team_b_identity.json() == {"id": team_b["id"], "name": team_b["name"]}
-
 
 async def test_migration_indexes_are_present():
     async with engine.connect() as connection:

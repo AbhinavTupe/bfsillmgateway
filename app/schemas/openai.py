@@ -1,0 +1,28 @@
+"""Request and response schemas for the initial OpenAI-compatible API."""
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1)
+    max_tokens: int | None = Field(default=None, gt=0)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    stream: bool = False
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class MockControlRequest(BaseModel):
+    latency_ms: int | None = Field(default=None, ge=0)
+    error_rate: float | None = Field(default=None, ge=0, le=1)
+    down: bool | None = None
+
+    model_config = ConfigDict(extra="forbid")
