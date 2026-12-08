@@ -24,6 +24,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: INFO
       ENVIRONMENT: dev
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
     ports:
       - "8000:8000"
     depends_on:

@@ -12,7 +12,6 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6380/0"
     log_level: str = "INFO"
     environment: str = "production"
-    team_api_key_hash: str = ""
     admin_token: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
