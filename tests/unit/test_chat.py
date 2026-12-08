@@ -8,10 +8,69 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from app.api import chat as chat_api
 from app.api.auth import AuthenticatedTeam, require_team_key
 from app.config import get_settings
+from app.core.pii.redactor import PIIError
+from app.core.pii.validators import verhoeff_check_digit
 from app.main import create_app
+from app.providers.base import ChatRequest, ChatResult
 from app.providers.mock import set_mock_settings
+from app.providers.registry import ProviderRegistry
+
+
+class CapturingProvider:
+    def __init__(
+        self,
+        name: str,
+        *,
+        is_local: bool,
+        enabled: bool = True,
+        healthy: bool = True,
+    ) -> None:
+        self.name = name
+        self.is_local = is_local
+        self.approved = False
+        self.enabled = enabled
+        self._healthy = healthy
+        self.requests: list[ChatRequest] = []
+
+    async def complete(self, req: ChatRequest) -> ChatResult:
+        self.requests.append(req)
+        content = req.messages[-1]["content"]
+        return ChatResult(
+            text=f"captured: {content}",
+            prompt_tokens=1,
+            completion_tokens=1,
+            finish_reason="stop",
+            provider=self.name,
+        )
+
+    def stream(self, req: ChatRequest) -> AsyncIterator[str]:
+        raise NotImplementedError
+
+    async def healthy(self) -> bool:
+        return self._healthy
+
+
+def _install_capturing_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_enabled: bool = True,
+    local_healthy: bool = True,
+) -> tuple[CapturingProvider, CapturingProvider]:
+    cloud = CapturingProvider("mock-cloud", is_local=False)
+    local = CapturingProvider(
+        "mock-local",
+        is_local=True,
+        enabled=local_enabled,
+        healthy=local_healthy,
+    )
+    providers = ProviderRegistry()
+    providers.register(cloud)
+    providers.register(local)
+    monkeypatch.setattr(chat_api, "registry", providers)
+    return cloud, local
 
 
 @pytest_asyncio.fixture
@@ -25,6 +84,10 @@ async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncCli
     async def authenticated_team() -> AuthenticatedTeam:
         return AuthenticatedTeam(id=uuid4(), name="unit-test")
 
+    async def authenticate_chat(_request, _session) -> AuthenticatedTeam:
+        return await authenticated_team()
+
+    monkeypatch.setattr(chat_api, "require_team_key", authenticate_chat)
     app.dependency_overrides[require_team_key] = authenticated_team
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -63,6 +126,162 @@ async def test_chat_completion_shape_and_model_alias(chat_client, model: str) ->
     assert body["usage"]["completion_tokens"] == 4
     assert body["usage"]["total_tokens"] == 6
     assert response.headers["X-Gateway-Provider"] == "mock-cloud"
+    assert response.headers["X-Gateway-Sensitivity"] == "STANDARD"
+    assert response.headers["X-Gateway-Redactions"] == "0"
+
+
+async def test_pii_is_redacted_before_provider_response_and_logs(
+    chat_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    aadhaar_prefix = "23456789012"
+    aadhaar = aadhaar_prefix + verhoeff_check_digit(aadhaar_prefix)
+    raw_values = ("ABCPH1234D", aadhaar, "4111111111111111")
+
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": " ".join(raw_values)}],
+        },
+    )
+
+    captured_text = repr(local.requests)
+    assert response.status_code == 200
+    assert all(value not in captured_text for value in raw_values)
+    assert "[PAN_1]" in captured_text
+    assert "[AADHAAR_1]" in captured_text
+    assert "[CARD_1]" in captured_text
+    assert all(value not in response.text for value in raw_values)
+    assert all(value not in caplog.text for value in raw_values)
+    assert cloud.requests == []
+    assert len(local.requests) == 1
+    assert response.headers["X-Gateway-Sensitivity"] == "SENSITIVE"
+    assert response.headers["X-Gateway-Redactions"] == "3"
+
+
+async def test_pii_request_uses_only_local_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "PAN ABCPH1234D"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert cloud.requests == []
+    assert len(local.requests) == 1
+    assert response.headers["X-Gateway-Provider"] == "mock-local"
+
+
+@pytest.mark.parametrize(
+    ("local_enabled", "local_healthy"),
+    [(False, True), (True, False)],
+)
+async def test_sensitive_request_does_not_fall_back_to_cloud(
+    chat_client,
+    monkeypatch: pytest.MonkeyPatch,
+    local_enabled: bool,
+    local_healthy: bool,
+) -> None:
+    cloud, local = _install_capturing_providers(
+        monkeypatch, local_enabled=local_enabled, local_healthy=local_healthy
+    )
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "PAN ABCPH1234D"}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "no_eligible_provider"
+    assert cloud.requests == []
+    assert local.requests == []
+
+
+async def test_non_pii_request_uses_cloud_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello there"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(cloud.requests) == 1
+    assert local.requests == []
+    assert response.headers["X-Gateway-Sensitivity"] == "STANDARD"
+
+
+async def test_sensitive_client_hint_uses_local_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "sensitive"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello there"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert cloud.requests == []
+    assert len(local.requests) == 1
+    assert response.headers["X-Gateway-Sensitivity"] == "SENSITIVE"
+
+
+async def test_client_hint_cannot_lower_pii_sensitivity(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "standard"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "PAN ABCPH1234D"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert cloud.requests == []
+    assert len(local.requests) == 1
+    assert response.headers["X-Gateway-Sensitivity"] == "SENSITIVE"
+
+
+async def test_redaction_failure_fails_closed_before_provider_call(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    def fail_redaction(_messages):
+        raise PIIError("safe generic failure")
+
+    monkeypatch.setattr(chat_api, "redact", fail_redaction)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "compliance_check_failed"
+    assert cloud.requests == []
+    assert local.requests == []
 
 
 async def test_streaming_is_rejected_with_openai_error(chat_client) -> None:
@@ -130,8 +349,8 @@ async def test_mock_failure_toggle_returns_upstream_error(chat_client) -> None:
 
     assert control.status_code == 200
     assert control.json()["down"] is True
-    assert response.status_code == 502
-    assert response.json()["error"]["type"] == "upstream_error"
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "no_eligible_provider"
     assert response.json()["error"]["request_id"] == response.headers["X-Request-ID"]
 
 

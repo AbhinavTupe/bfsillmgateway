@@ -5,14 +5,20 @@ from dataclasses import dataclass
 
 from app.core.pii.validators import luhn_valid, pan_entity_valid, verhoeff_valid
 
-_PAN_PATTERN = re.compile(r"(?<![A-Z0-9])[A-Z]{5}[0-9]{4}[A-Z](?![A-Z0-9])")
+_PAN_PATTERN = re.compile(
+    r"(?<![A-Z0-9])[A-Z]{5}[0-9]{4}[A-Z](?![A-Z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
 _AADHAAR_PATTERN = re.compile(r"(?<![0-9])[2-9][0-9]{3}(?:[ -]?[0-9]{4}){2}(?![0-9])")
 _CARD_PATTERN = re.compile(r"(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])")
 _ACCOUNT_PATTERN = re.compile(
     r"(?i)(?:\baccount\b|\ba/c\b|\bacct\b|\bacc\s+no\.?)"
     r"\s*(?:number\b|no\.?(?=\s|[:#-]|[0-9]|$))?\s*[:#-]?\s*([0-9]{9,18})(?![0-9])"
 )
-_IFSC_PATTERN = re.compile(r"(?<![A-Z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Z0-9])")
+_IFSC_PATTERN = re.compile(
+    r"(?<![A-Z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
 _PHONE_PATTERN = re.compile(r"(?<![0-9])(?:\+91[ -]?|0)?[6-9][0-9]{9}(?![0-9])")
 _EMAIL_PATTERN = re.compile(
     r"(?<![A-Z0-9._%+-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+"

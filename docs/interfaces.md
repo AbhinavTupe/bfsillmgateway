@@ -33,6 +33,7 @@ class Provider(Protocol):
     name: str
     is_local: bool
     approved: bool
+    enabled: bool
     async def complete(self, req: ChatRequest) -> ChatResult: ...
     def stream(self, req: ChatRequest) -> AsyncIterator[str]: ...
     async def healthy(self) -> bool: ...
@@ -74,9 +75,13 @@ def classify(
 def eligible_providers(
     sensitivity: Sensitivity,
     registry: ProviderRegistry,
-    breakers: BreakerSet,
 ) -> list[Provider]: ...
 ```
+
+`eligible_providers` skips disabled providers and preserves the standard ordering
+`mock-cloud`, then `mock-local`. Sensitive requests include only providers marked local or
+approved. The chat endpoint currently checks health and calls only the first eligible provider;
+it does not retry or fall back.
 
 ## `core/ratelimit/token_bucket.py` (Contributor B)
 

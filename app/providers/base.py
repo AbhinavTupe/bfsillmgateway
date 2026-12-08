@@ -43,6 +43,7 @@ class Provider(Protocol):
     name: str
     is_local: bool
     approved: bool
+    enabled: bool
 
     async def complete(self, req: ChatRequest) -> ChatResult: ...
 

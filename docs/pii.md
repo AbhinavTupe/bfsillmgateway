@@ -6,6 +6,7 @@ expressions plus PAN entity validation, Verhoeff checksums for Aadhaar, and Luhn
 cards. PAN and IFSC patterns are uppercase-only: lowercase variants are not detected. Account
 numbers are detected only when introduced by account-context words.
 
+PAN and IFSC matching is case-insensitive; PAN format and entity-code validation still applies.
 Text is normalized with Unicode NFKC and zero-width format characters are removed before
 scanning. Finding offsets refer to this normalized text. Overlapping matches resolve by priority:
 CARD, AADHAAR, PAN, IFSC, EMAIL, PHONE, ACCOUNT; within a priority, longer matches win. Redaction
