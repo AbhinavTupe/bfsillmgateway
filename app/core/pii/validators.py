@@ -84,12 +84,12 @@ def verhoeff_check_digit(value: str) -> str:
 
 def pan_entity_valid(value: str) -> bool:
     """Return whether a PAN has the specified format and entity character."""
+    normalized = value.upper()
     return (
         len(value) == 10
         and value.isascii()
-        and value.isupper()
-        and value[3] in _PAN_ENTITIES
-        and value[:5].isalpha()
-        and all("0" <= digit <= "9" for digit in value[5:9])
-        and value[9].isalpha()
+        and normalized[3] in _PAN_ENTITIES
+        and normalized[:5].isalpha()
+        and all("0" <= digit <= "9" for digit in normalized[5:9])
+        and normalized[9].isalpha()
     )

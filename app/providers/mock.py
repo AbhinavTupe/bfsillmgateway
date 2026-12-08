@@ -22,6 +22,7 @@ class MockProvider:
         self.name = name
         self.is_local = is_local
         self.approved = approved
+        self.enabled = True
         self.settings = MockSettings()
 
     def set_settings(

@@ -8,8 +8,13 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import AuthenticatedTeam, require_team_key
+from app.core.pii.redactor import PIIError, redact
+from app.core.routing.classify import classify
+from app.core.routing.router import Sensitivity, eligible_providers
+from app.db.session import get_db_session
 from app.providers.base import ChatRequest, ProviderError
 from app.providers.registry import registry
 from app.schemas.errors import error_response
@@ -32,7 +37,7 @@ def _invalid_request(request: Request, message: str) -> JSONResponse:
 @router.post("/chat/completions")
 async def create_chat_completion(
     request: Request,
-    _: Annotated[AuthenticatedTeam, Depends(require_team_key)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
     try:
         raw_body = await request.body()
@@ -46,9 +51,56 @@ async def create_chat_completion(
     if body.model not in _MODEL_ALIASES:
         return _invalid_request(request, "Unknown model alias")
 
-    provider = registry.get("mock-cloud")
+    # Validate the body before authentication so malformed requests are rejected first.
+    await require_team_key(request, session)
+    messages = [message.model_dump() for message in body.messages]
+    try:
+        redaction = redact(messages)
+    except PIIError:
+        body = error_response(
+            message="The compliance check could not be completed",
+            error_type="compliance_check_failed",
+            code="compliance_check_failed",
+            request_id=request.state.request_id,
+        )
+        return JSONResponse(status_code=503, content=body.model_dump())
+
+    hint_value = request.headers.get("x-gateway-sensitivity", "").strip().lower()
+    try:
+        client_hint = Sensitivity(hint_value) if hint_value else None
+    except ValueError:
+        client_hint = None
+
+    try:
+        sensitivity = classify(redaction, injection_flagged=False, client_hint=client_hint)
+    except (TypeError, ValueError):
+        body = error_response(
+            message="The compliance check could not be completed",
+            error_type="compliance_check_failed",
+            code="compliance_check_failed",
+            request_id=request.state.request_id,
+        )
+        return JSONResponse(status_code=503, content=body.model_dump())
+
+    eligible = eligible_providers(sensitivity, registry)
+    if not eligible or not await eligible[0].healthy():
+        body = error_response(
+            message="No eligible provider is available",
+            error_type="no_eligible_provider",
+            code="no_eligible_provider",
+            request_id=request.state.request_id,
+        )
+        return JSONResponse(
+            status_code=503,
+            content=body.model_dump(),
+            headers={
+                "X-Gateway-Sensitivity": sensitivity.value.upper(),
+                "X-Gateway-Redactions": str(redaction.count),
+            },
+        )
+    provider = eligible[0]
     chat_request = ChatRequest(
-        messages=[message.model_dump() for message in body.messages],
+        messages=redaction.messages,
         model_alias=body.model,
         max_tokens=body.max_tokens,
         temperature=body.temperature,
@@ -85,7 +137,11 @@ async def create_chat_completion(
                 "total_tokens": result.prompt_tokens + result.completion_tokens,
             },
         },
-        headers={"X-Gateway-Provider": result.provider},
+        headers={
+            "X-Gateway-Provider": result.provider,
+            "X-Gateway-Sensitivity": sensitivity.value.upper(),
+            "X-Gateway-Redactions": str(redaction.count),
+        },
     )
 
 

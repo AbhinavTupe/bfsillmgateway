@@ -83,19 +83,25 @@ def test_pan_entity_valid_accepts_allowed_entity_codes(entity: str) -> None:
     assert pan_entity_valid(f"ABC{entity}H1234D")
 
 
-@pytest.mark.parametrize("value", ["ABCXH1234D", "ABCPH123D", "abcph1234d"])
+@pytest.mark.parametrize("value", ["ABCXH1234D", "ABCPH123D"])
 def test_pan_entity_valid_rejects_invalid_values(value: str) -> None:
     assert not pan_entity_valid(value)
+
+
+def test_pan_entity_valid_accepts_lowercase_without_changing_entity_rules() -> None:
+    assert pan_entity_valid("abcph1234d")
 
 
 @pytest.mark.parametrize(
     ("text", "expected_type"),
     [
         ("ABCPH1234D", "PAN"),
+        ("abcph1234d", "PAN"),
         (VALID_AADHAAR, "AADHAAR"),
         ("4111 1111 1111 1111", "CARD"),
         ("account no. 123456789012", "ACCOUNT"),
         ("ABCD0123456", "IFSC"),
+        ("abcd0123456", "IFSC"),
         ("+919876543210", "PHONE"),
         ("synthetic.user@example.test", "EMAIL"),
     ],
@@ -113,11 +119,26 @@ def test_each_detector_matches_well_formed_sample(text: str, expected_type: str)
         "2026-12-08",
         "1234567890",
         "123456789012",
-        "abcd0123456",
+        "abcd1123456",
     ],
 )
 def test_detector_leaves_near_misses_untouched(text: str) -> None:
     assert find_matches(text) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "placeholder"),
+    [
+        ("abcph1234d", "[PAN_1]"),
+        ("abcd0123456", "[IFSC_1]"),
+    ],
+)
+def test_lowercase_pan_and_ifsc_use_existing_placeholders(
+    value: str, placeholder: str
+) -> None:
+    result = redact([{"role": "user", "content": value}])
+
+    assert result.messages[0]["content"] == placeholder
 
 
 def test_labeled_corpus_recall_and_per_type_metrics() -> None:

@@ -84,6 +84,37 @@ print(response.choices[0].message.content)
 
 Install the SDK separately if using this example; it is not a gateway dependency.
 
+## Compliance behaviour
+
+The gateway redacts detected PII before sending messages to a provider. Any detected PII makes
+the request `SENSITIVE`, so this example is routed to the local mock. The mock response shows
+the placeholder rather than the PAN. Set `GATEWAY_API_KEY` to a team key without printing it.
+
+```powershell
+$bodyFile = Join-Path $env:TEMP ("gateway-pii-" + [guid]::NewGuid().ToString("N") + ".json")
+$body = @{
+  model = "default"
+  messages = @(@{ role = "user"; content = "Please verify PAN abcph1234d." })
+} | ConvertTo-Json -Depth 5 -Compress
+[System.IO.File]::WriteAllText(
+  $bodyFile,
+  $body,
+  (New-Object System.Text.UTF8Encoding -ArgumentList $false)
+)
+try {
+  curl.exe -sS -X POST "http://localhost:8000/v1/chat/completions" `
+    -H "Authorization: Bearer $env:GATEWAY_API_KEY" `
+    -H "Content-Type: application/json" `
+    --data-binary "@$bodyFile"
+}
+finally {
+  Remove-Item -LiteralPath $bodyFile -ErrorAction SilentlyContinue
+}
+```
+
+The response includes `X-Gateway-Sensitivity: SENSITIVE` and `X-Gateway-Redactions: 1`.
+Prompt and response text are not written to gateway logs.
+
 ## Test and lint (PowerShell)
 
 ```powershell

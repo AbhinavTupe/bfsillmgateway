@@ -103,8 +103,13 @@ def _build_negatives(rng: random.Random) -> dict[str, list[str]]:
     bad_mobile_numbers = [
         rng.choice("012345") + _digits(rng, 9) for _ in range(SAMPLE_COUNT)
     ]
-    lowercase_pans = [_pan(rng).lower() for _ in range(SAMPLE_COUNT)]
-    lowercase_ifs_codes = [_ifsc(rng).lower() for _ in range(SAMPLE_COUNT)]
+    lowercase_pans = [
+        (pan[:3] + "X" + pan[4:]).lower() for pan in (_pan(rng) for _ in range(SAMPLE_COUNT))
+    ]
+    lowercase_ifs_codes = [
+        (ifsc[:4] + "1" + ifsc[5:]).lower()
+        for ifsc in (_ifsc(rng) for _ in range(SAMPLE_COUNT))
+    ]
 
     shared_examples = [
         "Date of record: 2026-12-08",
