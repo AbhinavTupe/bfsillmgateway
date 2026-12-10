@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -19,7 +20,11 @@ from app.core.resilience import CircuitBreakerRegistry
 from app.db.session import async_session, engine
 from app.logging_setup import configure_logging
 from app.middleware import RequestIdMiddleware
-from app.providers.registry import registry
+from app.providers.registry import (
+    register_configured_providers,
+    registry,
+    unregister_real_providers,
+)
 from app.schemas.errors import AuthenticationError, error_response
 
 logger = logging.getLogger(__name__)
@@ -41,6 +46,10 @@ def create_app() -> FastAPI:
             app.state.redis, fallback_factor=settings.fallback_factor
         )
         app.state.budget_store = BudgetStore(app.state.redis)
+        app.state.provider_http_client = httpx.AsyncClient(timeout=None)
+        register_configured_providers(
+            app.state.provider_http_client, settings, app.state.circuit_breakers
+        )
         try:
             await app.state.audit_writer.start()
             yield
@@ -49,9 +58,13 @@ def create_app() -> FastAPI:
                 await app.state.audit_writer.stop()
             finally:
                 try:
-                    await app.state.redis.aclose()
+                    unregister_real_providers()
+                    await app.state.provider_http_client.aclose()
                 finally:
-                    await engine.dispose()
+                    try:
+                        await app.state.redis.aclose()
+                    finally:
+                        await engine.dispose()
 
     app = FastAPI(title="BFSI LLM Gateway", lifespan=lifespan)
     app.state.audit_writer = AuditWriter(

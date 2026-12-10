@@ -39,6 +39,9 @@ def require_redis() -> None:
 def admin_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     token = "integration-admin-token"
     monkeypatch.setenv("ADMIN_TOKEN", token)
+    monkeypatch.setenv("OLLAMA_ENABLED", "false")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     get_settings.cache_clear()
     yield token
     get_settings.cache_clear()

@@ -19,6 +19,8 @@ def configure_logging(level: str) -> None:
     """Add structured console logging without removing host or test handlers."""
     root_logger = logging.getLogger()
     root_logger.setLevel(level.upper())
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     has_json_handler = any(
         getattr(handler, "_gateway_json_handler", False) for handler in root_logger.handlers
     )

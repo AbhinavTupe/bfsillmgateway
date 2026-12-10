@@ -44,5 +44,8 @@ select = ["E", "F", "I", "UP"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-m 'not integration'"
-markers = ["integration: tests requiring migrated Postgres and Redis services"]
+addopts = "-m 'not integration and not live_provider'"
+markers = [
+    "integration: tests requiring migrated Postgres and Redis services",
+    "live_provider: opt-in tests that call a configured real provider",
+]

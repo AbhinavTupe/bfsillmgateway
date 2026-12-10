@@ -67,6 +67,9 @@ The chat response is an OpenAI-shaped completion from `mock-cloud`. JSON is sent
 temporary file because inline JSON quoting is fragile in Windows PowerShell. Keep the issued
 key and admin token out of logs and source control.
 
+Rate-limit headers report bucket capacity (`burst`) in `X-RateLimit-Limit` and floored whole
+tokens left in `X-RateLimit-Remaining` (bounded by the limit); 429 responses include `Retry-After`.
+
 The official OpenAI Python SDK can target the gateway by setting `base_url`:
 
 ```python
@@ -195,6 +198,28 @@ finally {
   Remove-Item -LiteralPath $streamBodyFile -ErrorAction SilentlyContinue
 }
 ```
+
+## Real providers
+
+Real providers are disabled or absent by default; mock routing remains available without keys.
+The Ollama, OpenAI-compatible, Anthropic, approval, model alias, ordering, error, and pricing
+settings are documented in [docs/providers.md](docs/providers.md).
+
+PowerShell setup for local Ollama (after installing Ollama if needed):
+
+```powershell
+winget install Ollama.Ollama
+ollama pull llama3.2:1b
+$env:OLLAMA_ENABLED = "true"
+$env:OLLAMA_MODEL_DEFAULT = "llama3.2:1b"
+docker compose up --build -d
+```
+
+For OpenAI, set `$env:OPENAI_API_KEY = Read-Host "OpenAI API key"`; for Anthropic, use
+`$env:ANTHROPIC_API_KEY = Read-Host "Anthropic API key"`. Compose passes keys only from the
+current environment. Neither cloud provider is approved for SENSITIVE requests by default.
+Opt-in live tests are run with `pytest -m live_provider -q`; normal CI runs never make provider
+calls.
 
 ## Audit log
 

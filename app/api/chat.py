@@ -68,6 +68,13 @@ def _sse_data(payload: dict[str, object] | str) -> str:
     return f"data: {data}\n\n"
 
 
+def _rate_limit_headers(burst: int, remaining: int) -> dict[str, str]:
+    return {
+        "X-RateLimit-Limit": str(burst),
+        "X-RateLimit-Remaining": str(max(0, min(burst, math.floor(remaining)))),
+    }
+
+
 def _completion_chunk(
     *,
     completion_id: str,
@@ -138,6 +145,7 @@ async def create_chat_completion(
                 headers={
                     "Retry-After": str(max(1, math.ceil(rate_decision.retry_after))),
                     "X-Gateway-Injection": "none",
+                    **_rate_limit_headers(team.burst, rate_decision.remaining),
                 },
             )
 
@@ -370,8 +378,7 @@ async def create_chat_completion(
                 "X-Gateway-Sensitivity": sensitivity.value.upper(),
                 "X-Gateway-Redactions": str(redaction.count),
                 "X-Gateway-Injection": injection_header,
-                "X-RateLimit-Limit": str(team.rpm),
-                "X-RateLimit-Remaining": str(rate_decision.remaining),
+                **_rate_limit_headers(team.burst, rate_decision.remaining),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             }
@@ -609,8 +616,7 @@ async def create_chat_completion(
             "X-Gateway-Sensitivity": sensitivity.value.upper(),
             "X-Gateway-Redactions": str(redaction.count),
             "X-Gateway-Injection": injection_header,
-            "X-RateLimit-Limit": str(team.rpm),
-            "X-RateLimit-Remaining": str(rate_decision.remaining),
+            **_rate_limit_headers(team.burst, rate_decision.remaining),
         }
         if (
             team.monthly_budget_usd is not None
