@@ -40,6 +40,9 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 30 | Final provider-attempt timeout | Return 504 `upstream_timeout` after the final attempt times out | Return 502 unless the overall request deadline expires | Treat a provider timeout as an upstream timeout while preserving the stable API error code |
 | 31 | Retry backoff | Exponential full jitter: `random(0, min(cap, base * 2^n))` | Fixed or equal-jitter delay | Spread retry load and follow the spec formula |
 | 32 | Resilience breaker scope | One in-memory breaker registry per application instance; development-only reset for mock providers | Shared state or a production reset endpoint | Keep MVP state local and constrain operational controls to development |
+| 33 | Streaming failover boundary | Retry and eligible-provider failover only until the first upstream chunk is acquired; commit to that provider thereafter | Buffer all output before responding or switch providers mid-stream | Preserve streaming latency while preventing mixed-provider output |
+| 34 | Streaming usage fallback | Use provider token counts when supplied; otherwise estimate with whitespace-separated words and charge only delivered output | Guess tokenizer-specific counts or charge the full answer after disconnect | Keep budget/audit accounting explicit without claiming tokenizer accuracy |
+| 35 | Streaming interruption audit | Record HTTP 200 after SSE headers start, with `stream_interrupted` or `client_disconnected` error code | Rewrite the already-sent HTTP status or omit interrupted requests | Preserve actual HTTP status and retain the terminal stream outcome |
 
 ## Resolved questions (from spec section 21)
 

@@ -160,6 +160,42 @@ attempt timeout to exercise timeout handling. Recover with `fail_count = 0`, `fa
 $false`, `latency_ms = 0`, and `reset_breaker = $true`. These controls target only the named
 mock providers and are not mounted when disabled.
 
+## Streaming
+
+Send `"stream": true` for OpenAI-compatible SSE output. Authentication, rate/budget checks,
+injection checks, PII redaction, classification, and eligible routing finish before the stream
+starts; provider-bound messages are redacted. Retries and eligible-provider failover are allowed
+only until the gateway obtains the first upstream chunk. After that it stays with the same
+provider. A mid-stream failure or idle timeout emits a generic SSE error and `[DONE]`; a
+disconnect cancels the upstream stream. Requests rejected before the first chunk still receive
+normal JSON errors. See [docs/streaming.md](docs/streaming.md) for audit, budget, token-estimate,
+timeout, and mock-control details.
+
+PowerShell-safe example using a temporary request file and `curl.exe -N`:
+
+```powershell
+$streamBodyFile = Join-Path $env:TEMP ("gateway-stream-" + [guid]::NewGuid().ToString("N") + ".json")
+$streamBody = @{
+  model = "default"
+  messages = @(@{ role = "user"; content = "Stream a short greeting." })
+  stream = $true
+} | ConvertTo-Json -Depth 5 -Compress
+[System.IO.File]::WriteAllText(
+  $streamBodyFile,
+  $streamBody,
+  (New-Object System.Text.UTF8Encoding -ArgumentList $false)
+)
+try {
+  curl.exe -N -sS -X POST "http://localhost:8000/v1/chat/completions" `
+    -H "Authorization: Bearer $env:GATEWAY_API_KEY" `
+    -H "Content-Type: application/json" `
+    --data-binary "@$streamBodyFile"
+}
+finally {
+  Remove-Item -LiteralPath $streamBodyFile -ErrorAction SilentlyContinue
+}
+```
+
 ## Audit log
 
 Every authenticated chat request gets a metadata-only audit event, including compliance,

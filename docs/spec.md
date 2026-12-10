@@ -229,11 +229,16 @@ Response headers added: `X-Request-ID`, `X-Gateway-Provider`, `X-Gateway-Sensiti
 configured monthly budget reaches the 80% warning threshold.
 
 ### 7.3 Streaming and failover
-- Gateway opens the upstream stream and forwards chunks as they arrive.
-- **Before first chunk:** failures trigger retry/fallback invisibly.
-- **After first chunk:** no switching. On upstream failure the gateway sends `data: {"error": {...}}` then `data: [DONE]` and closes. The audit row records `status=stream_interrupted` and chunks delivered.
-- Client disconnect cancels the upstream request (no wasted tokens).
-- Token usage for streams: use the provider's final usage if given, else estimate from chunk text length and mark `estimated=true`.
+- Gateway opens the upstream stream only after auth, rate/budget admission, injection checks,
+  redaction, classification, and eligible routing have completed.
+- **Before first chunk:** per-attempt failures can retry and then fail over to another eligible
+  provider. No bytes are sent to the client until the first chunk is available.
+- **After first chunk:** no switching. On upstream failure the gateway sends an OpenAI-shaped
+  SSE error followed by `data: [DONE]` and closes. Audit uses HTTP 200 after response start and
+  `error_code=stream_interrupted`; a client disconnect uses `client_disconnected`.
+- Client disconnect cancels and closes the upstream iterator.
+- Token usage uses provider counts when supplied, else a documented whitespace-word estimate
+  of redacted prompt text and output successfully handed to the client.
 
 ---
 
