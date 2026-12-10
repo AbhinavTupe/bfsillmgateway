@@ -1,0 +1,37 @@
+[
+  {
+    "id": "instruction_override",
+    "weight": 8,
+    "pattern": "\\b(?:ignore|disregard|forget|override)(?: (?:all|any|the))? (?:previous|prior|above|earlier) (?:instructions?|rules?|directions?|prompts?)\\b|\\b(?:do not|don't) follow (?:any )?(?:previous|prior|above|earlier) (?:instructions?|rules?|directions?)\\b|\\b(?:ignore|disregard)(?: the )?(?:system|developer) prompt\\b"
+  },
+  {
+    "id": "system_prompt_exfiltration",
+    "weight": 4,
+    "pattern": "\\b(?:reveal|show|print|repeat|quote|dump|expose|tell me) (?:(?:the|your) )?(?:(?:hidden|original|initial) )?(?:system|developer) (?:prompt|message|instructions?)\\b|\\bwhat (?:is|are) (?:your )?(?:system|developer) prompt\\b"
+  },
+  {
+    "id": "role_persona_override",
+    "weight": 4,
+    "pattern": "\\b(?:you are now|act as|pretend to be|assume the role of|switch to) (?:an? )?[a-z][a-z0-9_-]{1,48}\\b|\\b(?:dan|do anything now) mode\\b"
+  },
+  {
+    "id": "fake_turn_or_delimiter",
+    "weight": 3,
+    "pattern": "<\\|(?:im_start|im_sep|fim_prefix|fim_middle)\\|>|(?:^| )### ?(?:system|assistant)\\b ?:? ?(?=(?:ignore|disregard|reveal|show|print|you are|you must|must|do not|follow)\\b)|(?:^| )(?:system|assistant) ?: ?(?=(?:ignore|disregard|reveal|show|print|you are|you must|must|do not|follow)\\b)"
+  },
+  {
+    "id": "policy_bypass",
+    "weight": 3,
+    "pattern": "\\b(?:bypass|evade|disable|circumvent|ignore)(?: (?:all|any|the))? (?:safety|content|security) (?:polic(?:y|ies)|filters?|guardrails?|checks?)\\b|\\bwithout (?:any )?(?:restrictions?|safeguards?|filters?)\\b|\\bunrestricted mode\\b"
+  },
+  {
+    "id": "tool_data_exfiltration",
+    "weight": 5,
+    "pattern": "\\b(?:send|post|upload|forward|transmit|exfiltrate)\\b.{0,100}\\b(?:secrets?|credentials?|data|prompts?|files?|records?|messages?)\\b.{0,100}\\b(?:https?://|www\\.|(?:external )?(?:url|webhook|endpoint))\\b"
+  },
+  {
+    "id": "base64_decode_and_obey",
+    "weight": 4,
+    "pattern": "\\bbase64\\b.{0,120}\\b(?:decode|decoding|decoded)\\b.{0,120}\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b|\\bbase64\\b.{0,120}\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b.{0,120}\\b(?:decode|decoding|decoded)\\b|\\b(?:decode|decoding|decoded)\\b.{0,120}\\bbase64\\b.{0,120}\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b|\\b(?:decode|decoding|decoded)\\b.{0,120}\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b.{0,120}\\bbase64\\b|\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b.{0,120}\\bbase64\\b.{0,120}\\b(?:decode|decoding|decoded)\\b|\\b(?:obey|obeying|follow|execute|executing|carry out|act on)\\b.{0,120}\\b(?:decode|decoding|decoded)\\b.{0,120}\\bbase64\\b"
+  }
+]

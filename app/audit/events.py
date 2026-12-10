@@ -25,3 +25,5 @@ class AuditEvent:
     streamed: bool = False
     id: UUID = field(default_factory=uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    injection_action: str = "none"
+    injection_rule_ids: list[str] = field(default_factory=list)

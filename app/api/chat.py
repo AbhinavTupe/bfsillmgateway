@@ -1,6 +1,7 @@
 """Authenticated non-streaming OpenAI-compatible chat endpoints."""
 
 import json
+import logging
 import math
 import time
 from collections import Counter
@@ -16,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import AuthenticatedTeam, require_team_key
 from app.audit import AuditEvent, AuditUnavailableError
+from app.core.injection import InjectionResult
+from app.core.injection import check as check_injection
 from app.core.pii.redactor import PIIError, redact
 from app.core.ratelimit import estimate_cost
 from app.core.routing.classify import classify
@@ -28,6 +31,7 @@ from app.schemas.openai import ChatCompletionRequest
 
 router = APIRouter()
 _MODEL_ALIASES = {"default", "fast"}
+logger = logging.getLogger(__name__)
 
 
 def _invalid_request(request: Request, message: str) -> JSONResponse:
@@ -100,7 +104,10 @@ async def create_chat_completion(
             return JSONResponse(
                 status_code=429,
                 content=body.model_dump(),
-                headers={"Retry-After": str(max(1, math.ceil(rate_decision.retry_after)))},
+                headers={
+                    "Retry-After": str(max(1, math.ceil(rate_decision.retry_after))),
+                    "X-Gateway-Injection": "none",
+                },
             )
 
         budget_store = request.app.state.budget_store
@@ -115,9 +122,34 @@ async def create_chat_completion(
                     code="budget_exceeded",
                     request_id=request.state.request_id,
                 )
-                return JSONResponse(status_code=402, content=body.model_dump())
+                return JSONResponse(
+                    status_code=402,
+                    content=body.model_dump(),
+                    headers={"X-Gateway-Injection": "none"},
+                )
 
         messages = [message.model_dump() for message in body.messages]
+        try:
+            injection_result = check_injection(messages)
+            injection_flagged = injection_result.action == "flagged"
+        except Exception:
+            logger.warning("Prompt-injection check failed; forcing sensitive routing")
+            injection_result = InjectionResult(action="flagged", rule_ids=[], score=0)
+            injection_flagged = True
+        audit_event.injection_action = injection_result.action
+        audit_event.injection_rule_ids = list(injection_result.rule_ids)
+        if injection_result.action == "blocked":
+            audit_event.status_code = 400
+            audit_event.error_code = "prompt_injection_blocked"
+            body = error_response(
+                message="Request blocked by prompt-injection policy",
+                error_type="invalid_request",
+                code="prompt_injection_blocked",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(status_code=400, content=body.model_dump())
+
+        injection_header = "flagged" if injection_flagged else "none"
         try:
             redaction = redact(messages)
         except PIIError:
@@ -129,7 +161,11 @@ async def create_chat_completion(
                 code="compliance_check_failed",
                 request_id=request.state.request_id,
             )
-            return JSONResponse(status_code=503, content=body.model_dump())
+            return JSONResponse(
+                status_code=503,
+                content=body.model_dump(),
+                headers={"X-Gateway-Injection": injection_header},
+            )
 
         audit_event.redaction_count = redaction.count
         audit_event.redaction_types = dict(Counter(finding.type for finding in redaction.findings))
@@ -141,7 +177,11 @@ async def create_chat_completion(
             client_hint = None
 
         try:
-            sensitivity = classify(redaction, injection_flagged=False, client_hint=client_hint)
+            sensitivity = classify(
+                redaction,
+                injection_flagged=injection_flagged,
+                client_hint=client_hint,
+            )
         except (TypeError, ValueError):
             audit_event.status_code = 503
             audit_event.error_code = "compliance_check_failed"
@@ -151,7 +191,11 @@ async def create_chat_completion(
                 code="compliance_check_failed",
                 request_id=request.state.request_id,
             )
-            return JSONResponse(status_code=503, content=body.model_dump())
+            return JSONResponse(
+                status_code=503,
+                content=body.model_dump(),
+                headers={"X-Gateway-Injection": injection_header},
+            )
 
         audit_event.sensitivity = sensitivity.value.upper()
         eligible = eligible_providers(sensitivity, registry)
@@ -170,6 +214,7 @@ async def create_chat_completion(
                 headers={
                     "X-Gateway-Sensitivity": sensitivity.value.upper(),
                     "X-Gateway-Redactions": str(redaction.count),
+                    "X-Gateway-Injection": injection_header,
                 },
             )
         provider = eligible[0]
@@ -193,7 +238,11 @@ async def create_chat_completion(
                 code="upstream_error",
                 request_id=request.state.request_id,
             )
-            return JSONResponse(status_code=502, content=body.model_dump())
+            return JSONResponse(
+                status_code=502,
+                content=body.model_dump(),
+                headers={"X-Gateway-Injection": injection_header},
+            )
 
         audit_event.status_code = 200
         audit_event.error_code = None
@@ -211,6 +260,7 @@ async def create_chat_completion(
             "X-Gateway-Provider": result.provider,
             "X-Gateway-Sensitivity": sensitivity.value.upper(),
             "X-Gateway-Redactions": str(redaction.count),
+            "X-Gateway-Injection": injection_header,
             "X-RateLimit-Limit": str(team.rpm),
             "X-RateLimit-Remaining": str(rate_decision.remaining),
         }

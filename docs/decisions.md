@@ -33,6 +33,9 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 23 | Budget unit | USD using a static price table | Token-only budget | Match the MVP's cost-estimation and monthly-budget requirements |
 | 24 | Real-provider tests | CI uses mocks only; real-provider runs are manual and opt-in | Paid real-provider calls in CI | Keep CI deterministic and avoid paid calls |
 | 25 | Audit batching defaults | Queue 1000 events; batch 100; flush at 1 second | Unbounded queue or per-request writes | Bound memory and keep audit latency low while making load behavior configurable |
+| 26 | Initial prompt-injection detector | Deterministic, bounded rule-based checks | Network service or ML classifier | Keep the MVP auditable, predictable, and dependency-free; this is a heuristic first line, not a guarantee |
+| 27 | Injection response policy | Default to `block` at the configured score; support `flag` and `off` modes | Always block every match or always allow matches | Separate strong combined signals from lower-confidence matches; flagged requests remain SENSITIVE |
+| 28 | Injection checker failure | Force SENSITIVE routing, audit generic metadata, and do not reject solely for checker failure | Treat failure as clean or automatically block | Preserve availability only through local/approved providers; never fail open to cloud |
 
 ## Resolved questions (from spec section 21)
 

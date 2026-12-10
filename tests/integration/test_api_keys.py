@@ -192,5 +192,7 @@ async def test_migration_indexes_are_present():
         "completion_tokens",
         "streamed",
         "cost_usd",
+        "injection_action",
+        "injection_rule_ids",
     } == {column["name"] for column in audit_columns}
     await engine.dispose()

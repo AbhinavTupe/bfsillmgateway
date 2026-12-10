@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -84,3 +85,9 @@ class AuditEventRecord(Base):
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
     streamed: Mapped[bool] = mapped_column(nullable=False)
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    injection_action: Mapped[str] = mapped_column(
+        Text, nullable=False, default="none", server_default="none"
+    )
+    injection_rule_ids: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )

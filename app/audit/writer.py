@@ -147,6 +147,8 @@ class AuditWriter:
                         completion_tokens=event.completion_tokens,
                         streamed=event.streamed,
                         cost_usd=event.cost_usd,
+                        injection_action=event.injection_action,
+                        injection_rule_ids=event.injection_rule_ids,
                     )
                     for event in events
                 ]
