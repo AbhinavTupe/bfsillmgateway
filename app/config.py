@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     provider_request_deadline_seconds: float = Field(default=30.0, gt=0)
     provider_breaker_failure_threshold: int = Field(default=5, ge=1)
     provider_breaker_cooldown_seconds: float = Field(default=10.0, gt=0)
+    stream_idle_timeout_seconds: float = Field(default=30.0, gt=0)
+    mock_stream_chunk_size: int = Field(default=12, ge=1)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

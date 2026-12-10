@@ -3,18 +3,35 @@
 import asyncio
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
 
 from app.core.resilience.circuit_breaker import CircuitBreaker, CircuitState
-from app.providers.base import ChatRequest, ChatResult, Provider, ProviderError
+from app.providers.base import (
+    ChatRequest,
+    ChatResult,
+    Provider,
+    ProviderError,
+    ProviderStreamChunk,
+)
 
 
 @dataclass(frozen=True)
 class ProviderExecution:
     result: ChatResult | None
+    error: ProviderError | None
+    attempts: int
+    admitted: bool
+    deadline_exceeded: bool = False
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class StreamExecution:
+    iterator: AsyncIterator[str | ProviderStreamChunk] | None
+    first_chunk: str | ProviderStreamChunk | None
     error: ProviderError | None
     attempts: int
     admitted: bool
@@ -116,6 +133,124 @@ async def execute_with_retries(
     except asyncio.CancelledError:
         breaker.abandon()
         raise
+
+
+async def execute_stream_with_retries(
+    provider: Provider,
+    request: ChatRequest,
+    breaker: CircuitBreaker,
+    *,
+    max_attempts: int,
+    backoff_base_seconds: float,
+    backoff_cap_seconds: float,
+    per_attempt_timeout_seconds: float,
+    deadline: float,
+) -> StreamExecution:
+    """Retry only while acquiring the first upstream stream chunk."""
+    if not 1 <= max_attempts <= 2:
+        raise ValueError("max_attempts must be one or two")
+    if deadline - time.monotonic() <= 0:
+        return StreamExecution(
+            None,
+            None,
+            ProviderError("Provider request timed out", retryable=True, status=504),
+            0,
+            True,
+            deadline_exceeded=True,
+            timed_out=True,
+        )
+    if not breaker.acquire():
+        return StreamExecution(None, None, None, 0, False)
+
+    attempts = 0
+    while attempts < max_attempts:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return StreamExecution(
+                None,
+                None,
+                ProviderError("Provider request timed out", retryable=True, status=504),
+                attempts,
+                True,
+                deadline_exceeded=True,
+                timed_out=True,
+            )
+
+        attempts += 1
+        iterator: AsyncIterator[str | ProviderStreamChunk] | None = None
+        try:
+            iterator = provider.stream(request)
+            first_chunk = await asyncio.wait_for(
+                anext(iterator),
+                timeout=min(per_attempt_timeout_seconds, remaining),
+            )
+            return StreamExecution(iterator, first_chunk, None, attempts, True)
+        except asyncio.CancelledError:
+            breaker.abandon()
+            raise
+        except StopAsyncIteration:
+            failure = ProviderError(
+                "Provider returned an empty stream", retryable=True, status=502
+            )
+            timed_out = False
+        except ProviderError as error:
+            failure = error
+            timed_out = error.status in (408, 504)
+        except (TimeoutError, httpx.TimeoutException):
+            failure = ProviderError("Provider stream timed out", retryable=True, status=504)
+            timed_out = True
+        except (ConnectionError, OSError, httpx.NetworkError):
+            failure = ProviderError("Provider stream connection failed", retryable=True)
+            timed_out = False
+        except Exception:
+            failure = ProviderError("Provider stream failed", retryable=True, status=502)
+            timed_out = False
+
+        if iterator is not None:
+            closer = getattr(iterator, "aclose", None)
+            if closer is not None:
+                try:
+                    await closer()
+                except (RuntimeError, OSError, ProviderError):
+                    pass
+
+        breaker.record_failure()
+        if not is_retryable_provider_error(failure):
+            return StreamExecution(None, None, failure, attempts, True, timed_out=timed_out)
+        if attempts >= max_attempts or breaker.state is CircuitState.OPEN:
+            return StreamExecution(None, None, failure, attempts, True, timed_out=timed_out)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return StreamExecution(
+                None,
+                None,
+                failure,
+                attempts,
+                True,
+                deadline_exceeded=True,
+                timed_out=timed_out,
+            )
+        jitter = full_jitter_delay(
+            base_seconds=backoff_base_seconds,
+            cap_seconds=backoff_cap_seconds,
+            attempt=attempts - 1,
+        )
+        delay = max(jitter, failure.retry_after or 0.0)
+        if delay >= remaining:
+            await asyncio.sleep(remaining)
+            return StreamExecution(
+                None,
+                None,
+                failure,
+                attempts,
+                True,
+                deadline_exceeded=True,
+                timed_out=timed_out,
+            )
+        await asyncio.sleep(delay)
+
+    return StreamExecution(None, None, None, attempts, True)
 
 
 def is_retryable_provider_error(error: ProviderError) -> bool:

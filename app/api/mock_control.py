@@ -17,7 +17,7 @@ router = APIRouter()
 async def control_mock(
     request: Request,
     _: Annotated[None, Depends(require_admin_token)],
-) -> dict[str, int | float | bool | str]:
+) -> dict[str, int | float | bool | str | None]:
     """Expose mock controls only in development."""
     if get_settings().environment.lower() != "dev":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -39,5 +39,9 @@ async def control_mock(
         "down": settings.down,
         "fail_count": settings.fail_count,
         "fail_always": settings.fail_always,
+        "stream_fail_before_first_chunk": settings.stream_fail_before_first_chunk,
+        "stream_fail_after_chunks": settings.stream_fail_after_chunks,
+        "stream_first_chunk_delay_ms": settings.stream_first_chunk_delay_ms,
+        "stream_chunk_delay_ms": settings.stream_chunk_delay_ms,
         "breaker_reset": body.reset_breaker,
     }

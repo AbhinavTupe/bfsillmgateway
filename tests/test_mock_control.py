@@ -244,12 +244,20 @@ async def test_named_mock_control_injects_failures_and_resets_breaker(
                         "provider": "mock-local",
                         "fail_count": 1,
                         "fail_always": False,
+                        "stream_fail_before_first_chunk": True,
+                        "stream_fail_after_chunks": 2,
+                        "stream_first_chunk_delay_ms": 10,
+                        "stream_chunk_delay_ms": 20,
                         "reset_breaker": True,
                     },
                 )
                 assert response.status_code == 200
                 assert response.json()["provider"] == "mock-local"
                 assert response.json()["breaker_reset"] is True
+                assert response.json()["stream_fail_before_first_chunk"] is True
+                assert response.json()["stream_fail_after_chunks"] == 2
+                assert response.json()["stream_first_chunk_delay_ms"] == 10
+                assert response.json()["stream_chunk_delay_ms"] == 20
                 assert breaker.state == "closed"
                 with pytest.raises(ProviderError):
                     await mock_local.complete(request)
@@ -261,4 +269,8 @@ async def test_named_mock_control_injects_failures_and_resets_breaker(
             down=False,
             fail_count=0,
             fail_always=False,
+            stream_fail_before_first_chunk=False,
+            stream_fail_after_chunks=0,
+            stream_first_chunk_delay_ms=0,
+            stream_chunk_delay_ms=0,
         )

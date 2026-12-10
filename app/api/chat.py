@@ -6,12 +6,14 @@ import logging
 import math
 import time
 from collections import Counter
+from collections.abc import AsyncIterator
 from decimal import Decimal
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+import httpx
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,11 +25,15 @@ from app.core.injection import InjectionResult
 from app.core.injection import check as check_injection
 from app.core.pii.redactor import PIIError, redact
 from app.core.ratelimit import estimate_cost
-from app.core.resilience import execute_with_retries, is_retryable_provider_error
+from app.core.resilience import (
+    execute_stream_with_retries,
+    execute_with_retries,
+    is_retryable_provider_error,
+)
 from app.core.routing.classify import classify
 from app.core.routing.router import Sensitivity, eligible_providers
 from app.db.session import get_db_session
-from app.providers.base import ChatRequest, ProviderError
+from app.providers.base import ChatRequest, ProviderError, ProviderStreamChunk
 from app.providers.registry import registry
 from app.schemas.errors import error_response
 from app.schemas.openai import ChatCompletionRequest
@@ -57,11 +63,33 @@ def _audit_unavailable(request: Request) -> JSONResponse:
     return JSONResponse(status_code=503, content=body.model_dump())
 
 
+def _sse_data(payload: dict[str, object] | str) -> str:
+    data = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
+    return f"data: {data}\n\n"
+
+
+def _completion_chunk(
+    *,
+    completion_id: str,
+    created: int,
+    model: str,
+    delta: dict[str, str],
+    finish_reason: str | None = None,
+) -> dict[str, object]:
+    return {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
 @router.post("/chat/completions")
 async def create_chat_completion(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> JSONResponse:
+) -> Response:
     started = time.perf_counter()
     try:
         raw_body = await request.body()
@@ -70,8 +98,6 @@ async def create_chat_completion(
     except (json.JSONDecodeError, UnicodeDecodeError, ValidationError):
         return _invalid_request(request, "Invalid chat completion request")
 
-    if body.stream:
-        return _invalid_request(request, "streaming not supported yet")
     if body.model not in _MODEL_ALIASES:
         return _invalid_request(request, "Unknown model alias")
 
@@ -84,6 +110,7 @@ async def create_chat_completion(
         team_id=team.id,
         key_prefix=team.key_prefix,
         model_alias=body.model,
+        streamed=body.stream,
     )
     writer = request.app.state.audit_writer
     try:
@@ -91,6 +118,7 @@ async def create_chat_completion(
     except AuditUnavailableError:
         return _audit_unavailable(request)
 
+    defer_audit = False
     try:
         rate_decision = await request.app.state.rate_limiter.check(
             team.id, team.rpm, team.burst
@@ -253,9 +281,253 @@ async def create_chat_completion(
             model_alias=body.model,
             max_tokens=body.max_tokens,
             temperature=body.temperature,
-            stream=False,
+            stream=body.stream,
             request_id=request.state.request_id,
         )
+        if body.stream:
+            attempts = 0
+            providers_tried: list[str] = []
+            selected_provider = None
+            selected_iterator = None
+            first_chunk: str | ProviderStreamChunk | None = None
+            last_error: ProviderError | None = None
+            deadline_exceeded = False
+            last_timed_out = False
+            for provider in healthy_eligible:
+                execution = await execute_stream_with_retries(
+                    provider,
+                    chat_request,
+                    breakers.get(provider.name),
+                    max_attempts=settings.provider_max_attempts,
+                    backoff_base_seconds=settings.provider_backoff_base_seconds,
+                    backoff_cap_seconds=settings.provider_backoff_cap_seconds,
+                    per_attempt_timeout_seconds=settings.provider_attempt_timeout_seconds,
+                    deadline=deadline,
+                )
+                if not execution.admitted:
+                    continue
+                attempts += execution.attempts
+                if execution.attempts and provider.name not in providers_tried:
+                    providers_tried.append(provider.name)
+                audit_event.provider = provider.name
+                if execution.iterator is not None:
+                    selected_provider = provider
+                    selected_iterator = execution.iterator
+                    first_chunk = execution.first_chunk
+                    break
+                last_error = execution.error
+                deadline_exceeded = execution.deadline_exceeded
+                last_timed_out = execution.timed_out
+                if deadline_exceeded or last_error is None:
+                    break
+                if not is_retryable_provider_error(last_error):
+                    break
+
+            audit_event.attempts = attempts
+            audit_event.providers_tried = providers_tried
+            if selected_provider is None or selected_iterator is None:
+                if deadline_exceeded or last_timed_out:
+                    status_code = 504
+                    error_code = "upstream_timeout"
+                    message = "The upstream provider timed out"
+                elif attempts == 0:
+                    status_code = 503
+                    error_code = "no_eligible_provider"
+                    message = "No eligible provider is available"
+                else:
+                    status_code = 502
+                    error_code = "upstream_error"
+                    message = "The upstream provider failed"
+                audit_event.status_code = status_code
+                audit_event.error_code = error_code
+                body = error_response(
+                    message=message,
+                    error_type=error_code,
+                    code=error_code,
+                    request_id=request.state.request_id,
+                )
+                return JSONResponse(
+                    status_code=status_code,
+                    content=body.model_dump(),
+                    headers={"X-Gateway-Injection": injection_header},
+                )
+
+            provider_name = selected_provider.name
+            completion_id = f"chatcmpl-{uuid4().hex}"
+            created = int(time.time())
+            prompt_estimate = sum(
+                len(message["content"].split())
+                for message in redaction.messages
+                if isinstance(message.get("content"), str)
+            )
+            audit_event.status_code = 200
+            audit_event.error_code = None
+            audit_event.provider = provider_name
+            stream_breaker = breakers.get(provider_name)
+            response_headers = {
+                "X-Gateway-Provider": provider_name,
+                "X-Gateway-Attempts": str(attempts),
+                "X-Gateway-Sensitivity": sensitivity.value.upper(),
+                "X-Gateway-Redactions": str(redaction.count),
+                "X-Gateway-Injection": injection_header,
+                "X-RateLimit-Limit": str(team.rpm),
+                "X-RateLimit-Remaining": str(rate_decision.remaining),
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            }
+
+            async def stream_response() -> AsyncIterator[str]:
+                emitted_text = ""
+                provider_prompt_tokens: int | None = None
+                provider_completion_tokens: int | None = None
+                finish_reason = "stop"
+                stream_error: tuple[str, str] | None = None
+                completed = False
+                try:
+                    yield _sse_data(
+                        _completion_chunk(
+                            completion_id=completion_id,
+                            created=created,
+                            model=body.model,
+                            delta={"role": "assistant"},
+                        )
+                    )
+                    current_chunk = first_chunk
+                    while True:
+                        if isinstance(current_chunk, ProviderStreamChunk):
+                            content = current_chunk.content
+                            if current_chunk.prompt_tokens is not None:
+                                provider_prompt_tokens = current_chunk.prompt_tokens
+                            if current_chunk.completion_tokens is not None:
+                                provider_completion_tokens = current_chunk.completion_tokens
+                            if current_chunk.finish_reason is not None:
+                                finish_reason = current_chunk.finish_reason
+                        else:
+                            content = current_chunk
+                        if content:
+                            yield _sse_data(
+                                _completion_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=body.model,
+                                    delta={"content": content},
+                                )
+                            )
+                            emitted_text += content
+
+                        try:
+                            current_chunk = await asyncio.wait_for(
+                                anext(selected_iterator),
+                                timeout=settings.stream_idle_timeout_seconds,
+                            )
+                        except StopAsyncIteration:
+                            completed = True
+                            break
+                        except (TimeoutError, httpx.TimeoutException):
+                            stream_error = (
+                                "upstream_timeout",
+                                "The upstream provider timed out while streaming",
+                            )
+                            stream_breaker.record_failure()
+                            break
+                        except ProviderError:
+                            stream_error = (
+                                "upstream_error",
+                                "The upstream provider failed while streaming",
+                            )
+                            stream_breaker.record_failure()
+                            break
+                        except (ConnectionError, OSError, httpx.NetworkError):
+                            stream_error = (
+                                "upstream_error",
+                                "The upstream provider failed while streaming",
+                            )
+                            stream_breaker.record_failure()
+                            break
+                        except Exception:
+                            logger.warning(
+                                "provider.stream.failed", extra={"provider": provider_name}
+                            )
+                            stream_error = (
+                                "upstream_error",
+                                "The upstream provider failed while streaming",
+                            )
+                            stream_breaker.record_failure()
+                            break
+
+                    if completed:
+                        stream_breaker.record_success()
+                        yield _sse_data(
+                            _completion_chunk(
+                                completion_id=completion_id,
+                                created=created,
+                                model=body.model,
+                                delta={},
+                                finish_reason=finish_reason,
+                            )
+                        )
+                    else:
+                        error_code, message = stream_error or (
+                            "upstream_error",
+                            "The upstream provider failed while streaming",
+                        )
+                        audit_event.error_code = "stream_interrupted"
+                        yield _sse_data(
+                            {
+                                "error": {
+                                    "message": message,
+                                    "type": error_code,
+                                    "code": error_code,
+                                    "request_id": request.state.request_id,
+                                }
+                            }
+                        )
+                    yield _sse_data("[DONE]")
+                except asyncio.CancelledError:
+                    audit_event.error_code = "client_disconnected"
+                    stream_breaker.abandon()
+                finally:
+                    try:
+                        closer = getattr(selected_iterator, "aclose", None)
+                        if closer is not None:
+                            await closer()
+                    except (RuntimeError, OSError, ProviderError):
+                        logger.warning(
+                            "provider.stream.close_failed", extra={"provider": provider_name}
+                        )
+                    try:
+                        prompt_tokens = (
+                            provider_prompt_tokens
+                            if provider_prompt_tokens is not None
+                            else prompt_estimate
+                        )
+                        completion_tokens = (
+                            provider_completion_tokens
+                            if provider_completion_tokens is not None and completed
+                            else len(emitted_text.split())
+                        )
+                        audit_event.prompt_tokens = prompt_tokens
+                        audit_event.completion_tokens = completion_tokens
+                        audit_event.cost_usd = estimate_cost(
+                            provider_name,
+                            body.model,
+                            prompt_tokens,
+                            completion_tokens,
+                        )
+                        await budget_store.add_spend(team.id, audit_event.cost_usd)
+                    finally:
+                        audit_event.latency_ms = max(
+                            0, round((time.perf_counter() - started) * 1000)
+                        )
+                        writer.complete(reservation)
+
+            defer_audit = True
+            return StreamingResponse(
+                stream_response(),
+                media_type="text/event-stream",
+                headers=response_headers,
+            )
+
         attempts = 0
         providers_tried: list[str] = []
         result = None
@@ -367,8 +639,9 @@ async def create_chat_completion(
             headers=response_headers,
         )
     finally:
-        audit_event.latency_ms = max(0, round((time.perf_counter() - started) * 1000))
-        writer.complete(reservation)
+        if not defer_audit:
+            audit_event.latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            writer.complete(reservation)
 
 
 @router.get("/models")

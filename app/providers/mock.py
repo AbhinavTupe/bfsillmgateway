@@ -7,7 +7,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Literal
 
-from app.providers.base import ChatRequest, ChatResult, ProviderError
+from app.config import get_settings
+from app.providers.base import ChatRequest, ChatResult, ProviderError, ProviderStreamChunk
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,10 @@ class MockSettings:
     down: bool = False
     fail_count: int = 0
     fail_always: bool = False
+    stream_fail_before_first_chunk: bool = False
+    stream_fail_after_chunks: int = 0
+    stream_first_chunk_delay_ms: int = 0
+    stream_chunk_delay_ms: int = 0
 
 
 class MockProvider:
@@ -38,6 +43,10 @@ class MockProvider:
         down: bool | None = None,
         fail_count: int | None = None,
         fail_always: bool | None = None,
+        stream_fail_before_first_chunk: bool | None = None,
+        stream_fail_after_chunks: int | None = None,
+        stream_first_chunk_delay_ms: int | None = None,
+        stream_chunk_delay_ms: int | None = None,
     ) -> MockSettings:
         with self._settings_lock:
             current = self.settings
@@ -47,6 +56,26 @@ class MockProvider:
                 down=current.down if down is None else down,
                 fail_count=current.fail_count if fail_count is None else fail_count,
                 fail_always=current.fail_always if fail_always is None else fail_always,
+                stream_fail_before_first_chunk=(
+                    current.stream_fail_before_first_chunk
+                    if stream_fail_before_first_chunk is None
+                    else stream_fail_before_first_chunk
+                ),
+                stream_fail_after_chunks=(
+                    current.stream_fail_after_chunks
+                    if stream_fail_after_chunks is None
+                    else stream_fail_after_chunks
+                ),
+                stream_first_chunk_delay_ms=(
+                    current.stream_first_chunk_delay_ms
+                    if stream_first_chunk_delay_ms is None
+                    else stream_first_chunk_delay_ms
+                ),
+                stream_chunk_delay_ms=(
+                    current.stream_chunk_delay_ms
+                    if stream_chunk_delay_ms is None
+                    else stream_chunk_delay_ms
+                ),
             )
             return self.settings
 
@@ -61,6 +90,10 @@ class MockProvider:
                     down=settings.down,
                     fail_count=settings.fail_count - 1,
                     fail_always=settings.fail_always,
+                    stream_fail_before_first_chunk=settings.stream_fail_before_first_chunk,
+                    stream_fail_after_chunks=settings.stream_fail_after_chunks,
+                    stream_first_chunk_delay_ms=settings.stream_first_chunk_delay_ms,
+                    stream_chunk_delay_ms=settings.stream_chunk_delay_ms,
                 )
         if settings.latency_ms:
             await asyncio.sleep(settings.latency_ms / 1000)
@@ -92,8 +125,48 @@ class MockProvider:
             provider=self.name,
         )
 
-    def stream(self, req: ChatRequest) -> AsyncIterator[str]:
-        raise ProviderError("Streaming is not supported by the mock provider")
+    def stream(self, req: ChatRequest) -> AsyncIterator[str | ProviderStreamChunk]:
+        with self._settings_lock:
+            settings = self.settings
+
+        async def chunks() -> AsyncIterator[str | ProviderStreamChunk]:
+            if settings.latency_ms:
+                await asyncio.sleep(settings.latency_ms / 1000)
+            if settings.stream_first_chunk_delay_ms:
+                await asyncio.sleep(settings.stream_first_chunk_delay_ms / 1000)
+            if (
+                settings.down
+                or settings.fail_always
+                or settings.stream_fail_before_first_chunk
+                or random.random() < settings.error_rate
+            ):
+                raise ProviderError(
+                    "Mock provider stream is unavailable", retryable=True, status=503
+                )
+
+            last_user_message = next(
+                (
+                    message["content"]
+                    for message in reversed(req.messages)
+                    if message["role"] == "user"
+                ),
+                "",
+            )
+            answer = f"Mock response: {last_user_message}" if last_user_message else "Mock response"
+            chunk_size = get_settings().mock_stream_chunk_size
+            for index, start in enumerate(range(0, len(answer), chunk_size)):
+                if index and settings.stream_chunk_delay_ms:
+                    await asyncio.sleep(settings.stream_chunk_delay_ms / 1000)
+                yield answer[start : start + chunk_size]
+                if (
+                    settings.stream_fail_after_chunks > 0
+                    and index + 1 >= settings.stream_fail_after_chunks
+                ):
+                    raise ProviderError(
+                        "Mock provider stream failed", retryable=True, status=503
+                    )
+
+        return chunks()
 
     async def healthy(self) -> bool:
         with self._settings_lock:
@@ -113,6 +186,10 @@ def set_mock_settings(
     down: bool | None = None,
     fail_count: int | None = None,
     fail_always: bool | None = None,
+    stream_fail_before_first_chunk: bool | None = None,
+    stream_fail_after_chunks: int | None = None,
+    stream_first_chunk_delay_ms: int | None = None,
+    stream_chunk_delay_ms: int | None = None,
 ) -> MockSettings:
     """Update a named mock provider for development controls and tests."""
     return _MOCK_PROVIDERS[provider].set_settings(
@@ -121,4 +198,8 @@ def set_mock_settings(
         down=down,
         fail_count=fail_count,
         fail_always=fail_always,
+        stream_fail_before_first_chunk=stream_fail_before_first_chunk,
+        stream_fail_after_chunks=stream_fail_after_chunks,
+        stream_first_chunk_delay_ms=stream_first_chunk_delay_ms,
+        stream_chunk_delay_ms=stream_chunk_delay_ms,
     )

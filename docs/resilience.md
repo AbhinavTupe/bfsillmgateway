@@ -69,5 +69,7 @@ prompt or response text.
 Breaker state is per application instance and is not shared across replicas. The development
 mock-control endpoint can reset a named mock provider's breaker; it is mounted only when
 `MOCK_CONTROL_ENABLED=true`, requires the admin token, and also requires `ENVIRONMENT=dev`.
-There are no breaker metrics yet. These rules apply to non-streaming chat;
-SSE streaming and its pre-first-chunk failover rule come next.
+There are no breaker metrics yet. Streaming requests use the same eligible candidate list, breaker admission, retry count,
+backoff, and status mapping while acquiring the first upstream chunk. Failover is prohibited
+after that first chunk; see [streaming.md](streaming.md) for SSE interruption, disconnect,
+and accounting behavior.

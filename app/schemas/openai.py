@@ -27,6 +27,10 @@ class MockControlRequest(BaseModel):
     down: bool | None = None
     fail_count: int | None = Field(default=None, ge=0)
     fail_always: bool | None = None
+    stream_fail_before_first_chunk: bool | None = None
+    stream_fail_after_chunks: int | None = Field(default=None, ge=0)
+    stream_first_chunk_delay_ms: int | None = Field(default=None, ge=0)
+    stream_chunk_delay_ms: int | None = Field(default=None, ge=0)
     reset_breaker: bool = False
 
     model_config = ConfigDict(extra="forbid")

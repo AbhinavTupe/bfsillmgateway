@@ -1,7 +1,6 @@
 # Provider interface
 
-This is the text-only provider contract from spec section 18. Implementations are intentionally
-deferred.
+This is the provider contract from spec section 18.
 
 ```python
 @dataclass
@@ -21,6 +20,13 @@ class ChatResult:
     finish_reason: str
     provider: str
 
+@dataclass
+class ProviderStreamChunk:
+    content: str = ""
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
 class ProviderError(Exception):
     retryable: bool
     status: int | None
@@ -31,6 +37,7 @@ class Provider(Protocol):
     is_local: bool
     approved: bool
     async def complete(self, req: ChatRequest) -> ChatResult: ...
-    def stream(self, req: ChatRequest) -> AsyncIterator[str]: ...
+    # Strings are content deltas; structured chunks may also provide finish/usage metadata.
+    def stream(self, req: ChatRequest) -> AsyncIterator[str | ProviderStreamChunk]: ...
     async def healthy(self) -> bool: ...
 ```

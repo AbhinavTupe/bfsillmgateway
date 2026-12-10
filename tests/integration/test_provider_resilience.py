@@ -18,7 +18,7 @@ pytestmark = pytest.mark.integration
 def fast_resilience_settings(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
     monkeypatch.setenv("PROVIDER_BREAKER_FAILURE_THRESHOLD", "3")
-    monkeypatch.setenv("PROVIDER_BREAKER_COOLDOWN_SECONDS", "0.02")
+    monkeypatch.setenv("PROVIDER_BREAKER_COOLDOWN_SECONDS", "0.2")
     get_settings.cache_clear()
     for provider in ("mock-cloud", "mock-local"):
         set_mock_settings(
@@ -28,6 +28,10 @@ def fast_resilience_settings(monkeypatch: pytest.MonkeyPatch):
             down=False,
             fail_count=0,
             fail_always=False,
+            stream_fail_before_first_chunk=False,
+            stream_fail_after_chunks=0,
+            stream_first_chunk_delay_ms=0,
+            stream_chunk_delay_ms=0,
         )
     yield
     for provider in ("mock-cloud", "mock-local"):
@@ -38,6 +42,10 @@ def fast_resilience_settings(monkeypatch: pytest.MonkeyPatch):
             down=False,
             fail_count=0,
             fail_always=False,
+            stream_fail_before_first_chunk=False,
+            stream_fail_after_chunks=0,
+            stream_first_chunk_delay_ms=0,
+            stream_chunk_delay_ms=0,
         )
     get_settings.cache_clear()
 
@@ -218,10 +226,69 @@ async def test_breaker_opens_skips_provider_then_recovers_after_cooldown(
     assert fast_fail.json()["error"]["code"] == "no_eligible_provider"
 
     set_mock_settings(provider="mock-local", fail_always=False, fail_count=0)
-    await asyncio.sleep(0.03)
+    await asyncio.sleep(0.21)
     recovered = await client.post("/v1/chat/completions", headers=headers, json=payload)
     assert recovered.status_code == 200
     assert recovered.headers["X-Gateway-Provider"] == "mock-local"
     rows = await _audit_rows(client, admin_token, team_id)
     codes = {row["error_code"] for row in rows}
     assert {"upstream_error", "no_eligible_provider", None} <= codes
+
+
+async def test_real_stream_interruption_and_sensitive_stream_audit_are_metadata_only(
+    client, admin_token: str
+) -> None:
+    team_id, key = await _create_team_and_key(client, admin_token)
+    private_marker = "stream-private-audit-marker"
+    set_mock_settings(provider="mock-cloud", stream_fail_after_chunks=1)
+    interrupted = await client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": private_marker}],
+            "stream": True,
+        },
+    )
+
+    assert interrupted.status_code == 200
+    assert interrupted.headers["content-type"].startswith("text/event-stream")
+    assert interrupted.headers["X-Gateway-Provider"] == "mock-cloud"
+    assert '"code":"upstream_error"' in interrupted.text
+    assert interrupted.text.rstrip().endswith("data: [DONE]")
+
+    rows = await _audit_rows(client, admin_token, team_id)
+    interrupted_row = next(
+        row for row in rows if row["streamed"] and row["error_code"] == "stream_interrupted"
+    )
+    assert interrupted_row["provider"] == "mock-cloud"
+    assert interrupted_row["status_code"] == 200
+    assert private_marker not in repr(rows)
+
+    raw_pan = "ABCPH1234D"
+    sensitive = await client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": f"PAN {raw_pan}"}],
+            "stream": True,
+        },
+    )
+    assert sensitive.status_code == 200
+    assert sensitive.headers["X-Gateway-Provider"] == "mock-local"
+    assert raw_pan not in sensitive.text
+
+    sensitive_rows = []
+    for _ in range(50):
+        sensitive_rows = await _audit_rows(client, admin_token, team_id)
+        if any(row["streamed"] and row["provider"] == "mock-local" for row in sensitive_rows):
+            break
+        await asyncio.sleep(0.1)
+    sensitive_row = next(
+        row
+        for row in sensitive_rows
+        if row["streamed"] and row["provider"] == "mock-local"
+    )
+    assert sensitive_row["sensitivity"] == "SENSITIVE"
+    assert raw_pan not in repr(sensitive_rows)
