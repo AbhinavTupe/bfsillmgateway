@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 import uvicorn
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport
 
 from app.api import chat as chat_api
 from app.api.auth import AuthenticatedTeam, require_team_key
@@ -21,8 +21,10 @@ from app.core.pii.redactor import PIIError
 from app.core.pii.validators import verhoeff_check_digit
 from app.core.ratelimit import LimitDecision
 from app.main import create_app
+from app.providers.anthropic import AnthropicProvider
 from app.providers.base import ChatRequest, ChatResult, ProviderError, ProviderStreamChunk
 from app.providers.mock import set_mock_settings
+from app.providers.openai_compat import OpenAICompatibleProvider
 from app.providers.registry import ProviderRegistry
 
 
@@ -140,6 +142,9 @@ def _install_capturing_providers(
 
 @pytest_asyncio.fixture
 async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setenv("OLLAMA_ENABLED", "false")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
     monkeypatch.setenv("ENVIRONMENT", "dev")
     monkeypatch.setenv("MOCK_CONTROL_ENABLED", "true")
@@ -158,7 +163,7 @@ async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncCli
     app.state.audit_writer = audit_writer
 
     async def authenticated_team() -> AuthenticatedTeam:
-        return AuthenticatedTeam(id=uuid4(), name="unit-test")
+        return AuthenticatedTeam(id=uuid4(), name="unit-test", rpm=60, burst=120)
 
     async def authenticate_chat(_request, _session) -> AuthenticatedTeam:
         return await authenticated_team()
@@ -217,9 +222,42 @@ async def test_chat_completion_shape_and_model_alias(chat_client, model: str) ->
     assert response.headers["X-Gateway-Sensitivity"] == "STANDARD"
     assert response.headers["X-Gateway-Redactions"] == "0"
     assert response.headers["X-Gateway-Injection"] == "none"
-    assert response.headers["X-RateLimit-Limit"] == "60"
-    assert 0 <= int(response.headers["X-RateLimit-Remaining"]) < 60
+    rate_limit = int(response.headers["X-RateLimit-Limit"])
+    remaining = int(response.headers["X-RateLimit-Remaining"])
+    assert rate_limit == 120
+    assert remaining == 119
+    assert 0 <= remaining <= rate_limit
     assert chat_client.audit_writer.events[-1].cost_usd > 0
+
+
+@pytest.mark.parametrize("reported_remaining", [999, -3])
+async def test_rate_limit_headers_are_bounded_by_burst(
+    chat_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    reported_remaining: int,
+) -> None:
+    team = AuthenticatedTeam(id=uuid4(), name="header-bound", rpm=60, burst=120)
+
+    async def authenticate(_request, _session) -> AuthenticatedTeam:
+        return team
+
+    class FixedDecisionLimiter:
+        async def check(self, _team_id, _rpm, _burst) -> LimitDecision:
+            return LimitDecision(True, reported_remaining, 0)
+
+    monkeypatch.setattr(chat_api, "require_team_key", authenticate)
+    chat_client.gateway_app.state.rate_limiter = FixedDecisionLimiter()
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert int(response.headers["X-RateLimit-Limit"]) == 120
+    assert 0 <= int(response.headers["X-RateLimit-Remaining"]) <= 120
 
 
 async def test_pii_is_redacted_before_provider_response_and_logs(
@@ -307,6 +345,57 @@ async def test_sensitive_request_does_not_fall_back_to_cloud(
     event = chat_client.audit_writer.events[-1]
     assert event.status_code == 503
     assert event.error_code == "no_eligible_provider"
+
+
+async def test_sensitive_request_with_only_real_cloud_providers_never_calls_them(
+    chat_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+
+    async def upstream(request):
+        calls.append(request)
+        raise AssertionError("an ineligible cloud provider was called")
+
+    client = AsyncClient(transport=MockTransport(upstream))
+    providers = ProviderRegistry()
+    providers.register(
+        OpenAICompatibleProvider(
+            name="openai",
+            base_url="https://provider.test/v1",
+            api_key="test-key",
+            is_local=False,
+            approved=False,
+            models={"default": "gpt-test"},
+            client=client,
+        )
+    )
+    providers.register(
+        AnthropicProvider(
+            base_url="https://provider.test/v1",
+            api_key="test-key",
+            approved=False,
+            models={"default": "claude-test"},
+            default_max_tokens=16,
+            client=client,
+        )
+    )
+    monkeypatch.setattr(chat_api, "registry", providers)
+    try:
+        response = await chat_client.post(
+            "/v1/chat/completions",
+            headers={"x-gateway-sensitivity": "sensitive"},
+            json={
+                "model": "default",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+    finally:
+        await client.aclose()
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "no_eligible_provider"
+    assert calls == []
 
 
 async def test_non_pii_request_uses_cloud_provider(
@@ -589,6 +678,10 @@ async def test_streaming_returns_openai_sse_chunks_and_stream_audit(chat_client)
     assert response.headers["x-gateway-sensitivity"] == "STANDARD"
     assert response.headers["x-gateway-redactions"] == "0"
     assert response.headers["x-gateway-injection"] == "none"
+    rate_limit = int(response.headers["x-ratelimit-limit"])
+    remaining = int(response.headers["x-ratelimit-remaining"])
+    assert rate_limit == 120
+    assert 0 <= remaining <= rate_limit
     lines = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
     chunks = [json.loads(line) for line in lines if line != "[DONE]"]
     assert chunks[0]["choices"][0]["delta"] == {"role": "assistant"}
@@ -1286,6 +1379,10 @@ async def test_rate_limit_rejection_is_audited_and_never_calls_provider(
     assert second.headers["content-type"].startswith("application/json")
     assert second.json()["error"]["type"] == "rate_limit_exceeded"
     assert int(second.headers["Retry-After"]) >= 1
+    rate_limit = int(second.headers["X-RateLimit-Limit"])
+    remaining = int(second.headers["X-RateLimit-Remaining"])
+    assert rate_limit == 1
+    assert 0 <= remaining <= rate_limit
     assert len(cloud.requests) == 1
     assert local.requests == []
     event = chat_client.audit_writer.events[-1]

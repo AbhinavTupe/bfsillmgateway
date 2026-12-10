@@ -43,6 +43,9 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 33 | Streaming failover boundary | Retry and eligible-provider failover only until the first upstream chunk is acquired; commit to that provider thereafter | Buffer all output before responding or switch providers mid-stream | Preserve streaming latency while preventing mixed-provider output |
 | 34 | Streaming usage fallback | Use provider token counts when supplied; otherwise estimate with whitespace-separated words and charge only delivered output | Guess tokenizer-specific counts or charge the full answer after disconnect | Keep budget/audit accounting explicit without claiming tokenizer accuracy |
 | 35 | Streaming interruption audit | Record HTTP 200 after SSE headers start, with `stream_interrupted` or `client_disconnected` error code | Rewrite the already-sent HTTP status or omit interrupted requests | Preserve actual HTTP status and retain the terminal stream outcome |
+| 36 | OpenAI-compatible adapters | Use one adapter for Ollama and OpenAI | Maintain separate nearly identical chat-completions clients | Share request, usage, SSE, and error mapping while configuring names, URLs, credentials, and models independently |
+| 37 | Cloud sensitive eligibility | OpenAI and Anthropic are unapproved for SENSITIVE requests unless explicitly approved by environment configuration | Treat redaction as sufficient approval | Keep the fail-closed eligibility rule for external providers |
+| 38 | Provider secrets | Load provider API keys from environment only; examples and Compose defaults stay blank | Commit or embed API keys in config or Compose | Keep credentials out of source, logs, request data, and default configuration |
 
 ## Resolved questions (from spec section 21)
 

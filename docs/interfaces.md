@@ -39,6 +39,16 @@ class Provider(Protocol):
     async def healthy(self) -> bool: ...
 ```
 
+Real provider adapters are configured from environment-backed settings and registered during
+application lifespan. Ollama and OpenAI share the OpenAI-compatible adapter; Anthropic uses the
+Messages API adapter. The provider registry retains both mock providers when real providers are
+absent. Cloud providers require an API key and are not approved for SENSITIVE requests unless
+their explicit approval flag is enabled; Ollama is local and approved.
+
+Streaming adapters emit string content deltas followed by a `ProviderStreamChunk` carrying
+available usage and finish-reason metadata. Adapter HTTP failures become generic `ProviderError`
+instances: timeouts, connection failures, 429, and 5xx are retryable; other 4xx responses are not.
+
 ## `core/pii/redactor.py` (Contributor B)
 
 ```python
@@ -121,3 +131,7 @@ class LimitDecision:
 
 async def check(team_id: UUID, rpm: int, burst: int) -> LimitDecision: ...
 ```
+
+Chat responses report `X-RateLimit-Limit` as the bucket `burst` capacity and
+`X-RateLimit-Remaining` as floored whole tokens left (bounded to `0..Limit`); 429 responses retain
+`Retry-After`.

@@ -8,7 +8,7 @@ from uuid import UUID
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.config import PRICE_TABLE
+from app.config import PRICE_TABLE, UNKNOWN_MODEL_PRICE
 
 logger = logging.getLogger(__name__)
 _SPEND_TTL_SECONDS = 40 * 24 * 60 * 60
@@ -31,9 +31,7 @@ def estimate_cost(
     """Estimate provider spend in USD using the configured per-1K-token rates."""
     prices = PRICE_TABLE.get((provider, model_alias))
     if prices is None:
-        prices = PRICE_TABLE.get((provider, "default"))
-    if prices is None:
-        raise ValueError(f"No token pricing configured for provider {provider!r}")
+        prices = UNKNOWN_MODEL_PRICE
     raw_cost = (
         Decimal(prompt_tokens) * prices[0] + Decimal(completion_tokens) * prices[1]
     ) / Decimal(1000)

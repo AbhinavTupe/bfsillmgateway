@@ -19,6 +19,8 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
       - .:/app
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: postgresql+asyncpg://gateway:gateway@postgres:5432/gateway
       REDIS_URL: redis://redis:6379/0
@@ -34,6 +36,22 @@ services:
       PROVIDER_REQUEST_DEADLINE_SECONDS: ${PROVIDER_REQUEST_DEADLINE_SECONDS:-30}
       PROVIDER_BREAKER_FAILURE_THRESHOLD: ${PROVIDER_BREAKER_FAILURE_THRESHOLD:-5}
       PROVIDER_BREAKER_COOLDOWN_SECONDS: ${PROVIDER_BREAKER_COOLDOWN_SECONDS:-10}
+      OLLAMA_ENABLED: ${OLLAMA_ENABLED:-false}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      OLLAMA_MODEL_DEFAULT: ${OLLAMA_MODEL_DEFAULT:-llama3.2:1b}
+      OLLAMA_MODEL_FAST: ${OLLAMA_MODEL_FAST:-llama3.2:1b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_APPROVED_FOR_SENSITIVE: ${OPENAI_APPROVED_FOR_SENSITIVE:-false}
+      OPENAI_MODEL_DEFAULT: ${OPENAI_MODEL_DEFAULT:-gpt-4o-mini}
+      OPENAI_MODEL_FAST: ${OPENAI_MODEL_FAST:-gpt-4o-mini}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.anthropic.com/v1}
+      ANTHROPIC_APPROVED_FOR_SENSITIVE: ${ANTHROPIC_APPROVED_FOR_SENSITIVE:-false}
+      ANTHROPIC_MODEL_DEFAULT: ${ANTHROPIC_MODEL_DEFAULT:-claude-3-5-haiku-latest}
+      ANTHROPIC_MODEL_FAST: ${ANTHROPIC_MODEL_FAST:-claude-3-5-haiku-latest}
+      ANTHROPIC_DEFAULT_MAX_TOKENS: ${ANTHROPIC_DEFAULT_MAX_TOKENS:-256}
+      PROVIDER_PREFERENCE: ${PROVIDER_PREFERENCE:-ollama,openai,anthropic,mock-cloud,mock-local}
     ports:
       - "8000:8000"
     depends_on:

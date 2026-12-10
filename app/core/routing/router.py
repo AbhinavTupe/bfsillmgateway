@@ -2,6 +2,7 @@
 
 from enum import Enum
 
+from app.config import get_settings
 from app.core.resilience.circuit_breaker import CircuitBreakerRegistry
 from app.providers.base import Provider
 from app.providers.registry import ProviderRegistry
@@ -18,19 +19,27 @@ def eligible_providers(
     breakers: CircuitBreakerRegistry | None = None,
 ) -> list[Provider]:
     """Return enabled providers in deterministic order for the requested sensitivity."""
-    providers = {provider.name: provider for provider in registry.list()}
-    if sensitivity is Sensitivity.STANDARD:
-        ordered = [
-            providers[name]
-            for name in ("mock-cloud", "mock-local")
-            if name in providers
+    candidates = registry.list()
+    if sensitivity is Sensitivity.SENSITIVE:
+        candidates = [
+            provider for provider in candidates if provider.is_local or provider.approved
         ]
-    else:
-        ordered = [
-            provider
-            for provider in registry.list()
-            if provider.is_local or provider.approved
-        ]
+    preference = [
+        name.strip()
+        for name in get_settings().provider_preference.split(",")
+        if name.strip()
+    ]
+    ranks = {name: index for index, name in enumerate(preference)}
+    ordered = [
+        provider
+        for _, provider in sorted(
+            enumerate(candidates),
+            key=lambda item: (
+                ranks.get(item[1].name, len(ranks)),
+                item[0],
+            ),
+        )
+    ]
     return [
         provider
         for provider in ordered

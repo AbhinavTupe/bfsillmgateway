@@ -59,10 +59,16 @@ async def test_token_bucket_refill_and_team_isolation() -> None:
     team_a = uuid4()
     team_b = uuid4()
 
-    assert (await limiter.check(team_a, rpm=2, burst=2)).allowed
-    assert (await limiter.check(team_a, rpm=2, burst=2)).allowed
+    first = await limiter.check(team_a, rpm=2, burst=2)
+    second = await limiter.check(team_a, rpm=2, burst=2)
+    assert first.allowed
+    assert second.allowed
+    assert first.remaining == 1
+    assert second.remaining == first.remaining - 1
     rejected = await limiter.check(team_a, rpm=2, burst=2)
     assert not rejected.allowed
+    assert rejected.remaining == 0
+    assert 0 <= rejected.remaining <= 2
     assert rejected.retry_after == pytest.approx(30)
     assert (await limiter.check(team_b, rpm=2, burst=2)).allowed
     assert await limiter.bucket_level(team_b, rpm=2, burst=2) == 1
@@ -71,6 +77,7 @@ async def test_token_bucket_refill_and_team_isolation() -> None:
     refilled = await limiter.check(team_a, rpm=2, burst=2)
     assert refilled.allowed
     assert refilled.remaining == 0
+    assert 0 <= refilled.remaining <= 2
 
 
 async def test_concurrent_requests_never_exceed_burst() -> None:
@@ -91,6 +98,8 @@ async def test_redis_failure_uses_stricter_degraded_bucket() -> None:
     decisions = [await limiter.check(team_id, rpm=4, burst=4) for _ in range(3)]
     assert [decision.allowed for decision in decisions] == [True, True, False]
     assert all(decision.degraded for decision in decisions)
+    assert [decision.remaining for decision in decisions] == [1, 0, 0]
+    assert all(0 <= decision.remaining <= 4 for decision in decisions)
     assert decisions[-1].retry_after == pytest.approx(30, abs=0.1)
 
 
@@ -112,6 +121,9 @@ async def test_monthly_spend_cost_and_utc_rollover() -> None:
     jan_month = datetime(2027, 1, 1, tzinfo=UTC)
     assert current_month_key(team_id, dec_month) != current_month_key(team_id, jan_month)
     assert estimate_cost("mock-cloud", "default", 1, 1) == Decimal("0.000300")
+    assert estimate_cost("openai", "unlisted", 1000, 1000) == Decimal("0.040000")
+    assert estimate_cost("ollama", "default", 1000, 1000) == Decimal("0.000000")
+    assert estimate_cost("ollama", "unlisted", 1000, 1000) == Decimal("0.040000")
 
 
 async def test_budget_store_uses_local_spend_when_redis_is_down() -> None:

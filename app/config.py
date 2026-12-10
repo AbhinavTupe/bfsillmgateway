@@ -14,7 +14,12 @@ PRICE_TABLE: dict[tuple[str, str], tuple[Decimal, Decimal]] = {
     ("mock-local", "fast"): (Decimal("0.005"), Decimal("0.01")),
     ("ollama", "default"): (Decimal("0"), Decimal("0")),
     ("ollama", "fast"): (Decimal("0"), Decimal("0")),
+    ("openai", "default"): (Decimal("0.00015"), Decimal("0.0006")),
+    ("openai", "fast"): (Decimal("0.00015"), Decimal("0.0006")),
+    ("anthropic", "default"): (Decimal("0.0008"), Decimal("0.004")),
+    ("anthropic", "fast"): (Decimal("0.0008"), Decimal("0.004")),
 }
+UNKNOWN_MODEL_PRICE = (Decimal("0.01"), Decimal("0.03"))
 
 
 class Settings(BaseSettings):
@@ -43,6 +48,22 @@ class Settings(BaseSettings):
     provider_breaker_cooldown_seconds: float = Field(default=10.0, gt=0)
     stream_idle_timeout_seconds: float = Field(default=30.0, gt=0)
     mock_stream_chunk_size: int = Field(default=12, ge=1)
+    ollama_enabled: bool = False
+    ollama_base_url: str = "http://host.docker.internal:11434/v1"
+    ollama_model_default: str = "llama3.2:1b"
+    ollama_model_fast: str = "llama3.2:1b"
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_approved_for_sensitive: bool = False
+    openai_model_default: str = "gpt-4o-mini"
+    openai_model_fast: str = "gpt-4o-mini"
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_approved_for_sensitive: bool = False
+    anthropic_model_default: str = "claude-3-5-haiku-latest"
+    anthropic_model_fast: str = "claude-3-5-haiku-latest"
+    anthropic_default_max_tokens: int = Field(default=256, ge=1)
+    provider_preference: str = "ollama,openai,anthropic,mock-cloud,mock-local"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
