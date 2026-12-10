@@ -10,6 +10,7 @@ jobs:
     env:
       DATABASE_URL: postgresql+asyncpg://gateway:gateway@localhost:5433/gateway
       ADMIN_TOKEN: ci-admin-token
+      REDIS_URL: redis://localhost:6380/0
     services:
       postgres:
         image: postgres:16
@@ -24,6 +25,15 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,3 +44,5 @@ jobs:
       - run: pytest
       - run: alembic upgrade head
       - run: pytest -m integration
+        env:
+          REDIS_URL: redis://localhost:6380/0
