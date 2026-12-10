@@ -27,3 +27,5 @@ class AuditEvent:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     injection_action: str = "none"
     injection_rule_ids: list[str] = field(default_factory=list)
+    attempts: int = 1
+    providers_tried: list[str] = field(default_factory=list)

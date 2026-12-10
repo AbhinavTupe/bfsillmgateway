@@ -6,6 +6,7 @@ Postgres/Redis services.
 
 Set `ADMIN_TOKEN` in your local environment before starting the stack. Compose waits for
 Postgres, runs `alembic upgrade head` as a one-shot service, then starts the app.
+An empty ADMIN_TOKEN disables all admin and mock-control routes.
 
 ```powershell
 docker compose up --build -d
@@ -115,6 +116,50 @@ finally {
 The response includes `X-Gateway-Sensitivity: SENSITIVE` and `X-Gateway-Redactions: 1`.
 Prompt and response text are not written to gateway logs.
 
+## Resilience
+
+Non-streaming requests retry timeout, connection, 429, and 5xx provider failures once per
+provider, then fail over only to another eligible provider. Exponential backoff uses full
+jitter, and an in-memory circuit breaker skips providers while open. SENSITIVE requests never
+fall back to cloud or otherwise ineligible providers. Successful calls include
+`X-Gateway-Provider` and `X-Gateway-Attempts`; retry and breaker configuration and status
+mapping are described in [docs/resilience.md](docs/resilience.md).
+
+**Warning: never enable mock controls in a real deployment.** They are disabled by default;
+set `MOCK_CONTROL_ENABLED=true` only for local development. The route also requires the admin
+token and `ENVIRONMENT=dev`, and only accepts mock providers. This
+PowerShell-safe `curl.exe` example makes a named provider fail once so the request succeeds on
+its retry:
+
+```powershell
+$controlFile = Join-Path $env:TEMP ("gateway-control-" + [guid]::NewGuid().ToString("N") + ".json")
+$control = @{
+  provider = "mock-cloud"
+  fail_count = 1
+  fail_always = $false
+  latency_ms = 0
+} | ConvertTo-Json -Compress
+[System.IO.File]::WriteAllText(
+  $controlFile,
+  $control,
+  (New-Object System.Text.UTF8Encoding -ArgumentList $false)
+)
+try {
+  curl.exe -sS -X POST "http://localhost:8000/mock/control" `
+    -H "Authorization: Bearer $env:ADMIN_TOKEN" `
+    -H "Content-Type: application/json" `
+    --data-binary "@$controlFile"
+}
+finally {
+  Remove-Item -LiteralPath $controlFile -ErrorAction SilentlyContinue
+}
+```
+
+Set `fail_always` to `$true` to exercise retry exhaustion, or set `latency_ms` above the
+attempt timeout to exercise timeout handling. Recover with `fail_count = 0`, `fail_always =
+$false`, `latency_ms = 0`, and `reset_breaker = $true`. These controls target only the named
+mock providers and are not mounted when disabled.
+
 ## Audit log
 
 Every authenticated chat request gets a metadata-only audit event, including compliance,
@@ -212,7 +257,8 @@ docker compose down
 
 Integration tests require a migrated Postgres database at `DATABASE_URL`; unit tests run
 without Docker. Settings can be overridden with environment variables; `.env.example`
-shows the local defaults. `ENVIRONMENT=dev` enables the development-only mock-control route.
+shows the local defaults. `MOCK_CONTROL_ENABLED=true` and `ENVIRONMENT=dev` are both required
+for the development-only mock-control route.
 
 ## PII detector corpus results
 

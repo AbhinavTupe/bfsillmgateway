@@ -1,5 +1,6 @@
 """FastAPI application factory and process entry point."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,10 +15,14 @@ from app.api.mock_control import router as mock_control_router
 from app.audit import AuditWriter
 from app.config import get_settings
 from app.core.ratelimit import BudgetStore, TokenBucketLimiter
+from app.core.resilience import CircuitBreakerRegistry
 from app.db.session import async_session, engine
 from app.logging_setup import configure_logging
 from app.middleware import RequestIdMiddleware
+from app.providers.registry import registry
 from app.schemas.errors import AuthenticationError, error_response
+
+logger = logging.getLogger(__name__)
 
 
 def create_app() -> FastAPI:
@@ -27,6 +32,10 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.mock_control_enabled and not settings.admin_token.strip():
+            logger.warning(
+                "mock control enabled but admin token unset; route will reject"
+            )
         app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
         app.state.rate_limiter = TokenBucketLimiter(
             app.state.redis, fallback_factor=settings.fallback_factor
@@ -51,6 +60,11 @@ def create_app() -> FastAPI:
         batch_size=settings.audit_batch_size,
         flush_interval_seconds=settings.audit_flush_interval_seconds,
     )
+    app.state.circuit_breakers = CircuitBreakerRegistry(
+        failure_threshold=settings.provider_breaker_failure_threshold,
+        cooldown_seconds=settings.provider_breaker_cooldown_seconds,
+        providers=registry.list(),
+    )
     app.add_middleware(RequestIdMiddleware)
 
     @app.exception_handler(AuthenticationError)
@@ -73,7 +87,8 @@ def create_app() -> FastAPI:
     app.include_router(health_router, prefix="/health", tags=["health"])
     app.include_router(chat_router, prefix="/v1", tags=["chat"])
     app.include_router(admin_router, prefix="/admin", tags=["admin"])
-    app.include_router(mock_control_router, tags=["mock"])
+    if settings.mock_control_enabled:
+        app.include_router(mock_control_router, tags=["mock"])
     return app
 
 

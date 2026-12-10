@@ -91,3 +91,7 @@ class AuditEventRecord(Base):
     injection_rule_ids: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    providers_tried: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )

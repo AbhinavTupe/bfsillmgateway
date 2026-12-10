@@ -53,9 +53,12 @@ async def require_admin_token(request: Request) -> None:
     """Keep generated team credentials out of the admin authentication path."""
     candidate = _bearer_token(request)
     configured_token = get_settings().admin_token
-    token_matches = hmac.compare_digest(candidate, configured_token)
+    token_matches = hmac.compare_digest(
+        candidate.encode("utf-8"), configured_token.encode("utf-8")
+    )
+    token_is_configured = bool(configured_token.strip())
     is_team_key_format = candidate.startswith("gw_live_")
-    if not candidate or not configured_token or not token_matches or is_team_key_format:
+    if not candidate or not token_is_configured or not token_matches or is_team_key_format:
         _raise_authentication_error(admin=True)
 
 

@@ -17,7 +17,7 @@ router = APIRouter()
 async def control_mock(
     request: Request,
     _: Annotated[None, Depends(require_admin_token)],
-) -> dict[str, int | float | bool]:
+) -> dict[str, int | float | bool | str]:
     """Expose mock controls only in development."""
     if get_settings().environment.lower() != "dev":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -26,9 +26,18 @@ async def control_mock(
     except (ValueError, ValidationError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid settings")
 
-    settings = set_mock_settings(**body.model_dump(exclude_unset=True))
+    settings = set_mock_settings(
+        provider=body.provider,
+        **body.model_dump(exclude={"provider", "reset_breaker"}, exclude_unset=True),
+    )
+    if body.reset_breaker:
+        request.app.state.circuit_breakers.reset(body.provider)
     return {
+        "provider": body.provider,
         "latency_ms": settings.latency_ms,
         "error_rate": settings.error_rate,
         "down": settings.down,
+        "fail_count": settings.fail_count,
+        "fail_always": settings.fail_always,
+        "breaker_reset": body.reset_breaker,
     }

@@ -21,8 +21,12 @@ class ChatCompletionRequest(BaseModel):
 
 
 class MockControlRequest(BaseModel):
+    provider: Literal["mock-cloud", "mock-local"] = "mock-cloud"
     latency_ms: int | None = Field(default=None, ge=0)
     error_rate: float | None = Field(default=None, ge=0, le=1)
     down: bool | None = None
+    fail_count: int | None = Field(default=None, ge=0)
+    fail_always: bool | None = None
+    reset_breaker: bool = False
 
     model_config = ConfigDict(extra="forbid")

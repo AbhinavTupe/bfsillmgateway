@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     environment: str = "production"
     admin_token: str = ""
+    mock_control_enabled: bool = False
     audit_queue_size: int = 1000
     audit_batch_size: int = 100
     audit_flush_interval_seconds: float = 1.0
@@ -33,6 +34,13 @@ class Settings(BaseSettings):
     injection_flag_threshold: int = Field(default=3, ge=1)
     injection_block_threshold: int = Field(default=8, ge=1)
     injection_max_message_chars: int = Field(default=8192, ge=1, le=1_000_000)
+    provider_max_attempts: int = Field(default=2, ge=1, le=2)
+    provider_backoff_base_seconds: float = Field(default=0.2, ge=0)
+    provider_backoff_cap_seconds: float = Field(default=2.0, gt=0)
+    provider_attempt_timeout_seconds: float = Field(default=10.0, gt=0)
+    provider_request_deadline_seconds: float = Field(default=30.0, gt=0)
+    provider_breaker_failure_threshold: int = Field(default=5, ge=1)
+    provider_breaker_cooldown_seconds: float = Field(default=10.0, gt=0)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

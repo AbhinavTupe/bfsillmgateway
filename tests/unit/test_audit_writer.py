@@ -84,6 +84,22 @@ async def test_audit_writer_flushes_when_batch_is_full() -> None:
     await writer.stop()
 
 
+async def test_audit_writer_persists_provider_attempt_metadata() -> None:
+    factory = FakeSessionFactory()
+    writer = _writer(factory, size=1, interval=1)
+    await writer.start()
+    event = _event()
+    event.attempts = 3
+    event.providers_tried = ["mock-cloud", "mock-cloud", "mock-local"]
+    writer.complete(writer.reserve(event))
+
+    await asyncio.wait_for(factory.flushed.wait(), timeout=1)
+    record = factory.batches[0][0]
+    assert record.attempts == 3
+    assert record.providers_tried == ["mock-cloud", "mock-cloud", "mock-local"]
+    await writer.stop()
+
+
 async def test_audit_writer_flushes_on_timer() -> None:
     factory = FakeSessionFactory()
     writer = _writer(factory, size=10, interval=0.02)
