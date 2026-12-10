@@ -83,6 +83,13 @@ def eligible_providers(
 approved. The chat endpoint currently checks health and calls only the first eligible provider;
 it does not retry or fall back.
 
+`core/injection.check(messages)` returns an `InjectionResult` with action (`none`, `flagged`, or
+`blocked`), stable `rule_ids`, and weighted `score`. The chat endpoint runs it after rate-limit
+and budget checks but before redaction; `flagged` is supplied as `injection_flagged=True` to
+`classify` and therefore forces SENSITIVE routing. A checker exception is treated the same way
+for routing, with no exception details recorded. `blocked` is rejected before classification or
+provider selection.
+
 ## Audit logging
 
 `app.audit.AuditEvent` contains metadata only: event ID/time, request and team IDs, API-key
@@ -96,7 +103,9 @@ requests to fail closed with `503 audit_unavailable`.
 Admins use `GET /admin/audit` for paginated JSON and `GET /admin/audit/export.csv` for a
 chunked CSV export. Both accept `team_id`, `from`, `to`, `sensitivity`, `limit` (maximum 1000),
 and `offset`; CSV exports all matching rows unless `limit` is supplied. Admin routes require
-the admin bearer token and never accept team API keys.
+the admin bearer token and never accept team API keys. The final audit columns are
+`injection_action` and `injection_rule_ids`, after the existing `cost_usd` column. Neither prompt
+text nor matched fragments are stored.
 
 ## `core/ratelimit/token_bucket.py` (Contributor B)
 

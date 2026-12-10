@@ -2,8 +2,9 @@
 
 from decimal import Decimal
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PRICE_TABLE: dict[tuple[str, str], tuple[Decimal, Decimal]] = {
@@ -28,8 +29,18 @@ class Settings(BaseSettings):
     audit_batch_size: int = 100
     audit_flush_interval_seconds: float = 1.0
     fallback_factor: float = Field(default=0.5, gt=0, lt=1)
+    injection_mode: Literal["off", "flag", "block"] = "block"
+    injection_flag_threshold: int = Field(default=3, ge=1)
+    injection_block_threshold: int = Field(default=8, ge=1)
+    injection_max_message_chars: int = Field(default=8192, ge=1, le=1_000_000)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @model_validator(mode="after")
+    def validate_injection_thresholds(self) -> "Settings":
+        if self.injection_block_threshold < self.injection_flag_threshold:
+            raise ValueError("Injection block threshold must be at least the flag threshold")
+        return self
 
 
 @lru_cache
