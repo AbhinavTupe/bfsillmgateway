@@ -191,5 +191,6 @@ async def test_migration_indexes_are_present():
         "prompt_tokens",
         "completion_tokens",
         "streamed",
+        "cost_usd",
     } == {column["name"] for column in audit_columns}
     await engine.dispose()

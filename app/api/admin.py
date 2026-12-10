@@ -5,10 +5,11 @@ import io
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
@@ -17,7 +18,12 @@ from app.db.models import AuditEventRecord, Team
 from app.db.session import async_session, get_db_session
 from app.repositories import audit_events
 from app.repositories.audit_events import AuditFilters
-from app.schemas.admin import CreateApiKeyResponse, CreateTeamRequest, TeamResponse
+from app.schemas.admin import (
+    CreateApiKeyResponse,
+    CreateTeamRequest,
+    TeamLimitsRequest,
+    TeamResponse,
+)
 from app.services import admin
 
 router = APIRouter()
@@ -40,6 +46,7 @@ _AUDIT_COLUMNS = (
     "prompt_tokens",
     "completion_tokens",
     "streamed",
+    "cost_usd",
 )
 
 
@@ -91,6 +98,7 @@ def _event_data(event: AuditEventRecord) -> dict[str, object]:
         "prompt_tokens": event.prompt_tokens,
         "completion_tokens": event.completion_tokens,
         "streamed": event.streamed,
+        "cost_usd": float(event.cost_usd) if event.cost_usd is not None else None,
     }
 
 
@@ -201,3 +209,55 @@ async def revoke_api_key(
     if not revoked:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put("/teams/{team_id}/limits")
+async def update_team_limits(
+    team_id: UUID,
+    body: TeamLimitsRequest,
+    _: AdminAccess,
+    session: DatabaseSession,
+) -> dict[str, object]:
+    team = await admin.update_team_limits(session, team_id=team_id, **body.model_dump())
+    if team is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+    return {
+        "id": str(team.id),
+        "rpm": team.rpm,
+        "burst": team.burst,
+        "monthly_budget_usd": (
+            float(team.monthly_budget_usd) if team.monthly_budget_usd is not None else None
+        ),
+    }
+
+
+@router.get("/teams/{team_id}/usage")
+async def get_team_usage(
+    team_id: UUID,
+    request: Request,
+    _: AdminAccess,
+    session: DatabaseSession,
+) -> dict[str, object]:
+    team = await session.get(Team, team_id)
+    if team is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+    spend, degraded = await request.app.state.budget_store.get_spend(team_id)
+    remaining = (
+        max(Decimal("0"), team.monthly_budget_usd - spend)
+        if team.monthly_budget_usd is not None
+        else None
+    )
+    bucket_level = await request.app.state.rate_limiter.bucket_level(
+        team_id, team.rpm, team.burst
+    )
+    return {
+        "team_id": str(team.id),
+        "month": datetime.now(UTC).strftime("%Y%m"),
+        "spend_usd": float(spend),
+        "budget_usd": (
+            float(team.monthly_budget_usd) if team.monthly_budget_usd is not None else None
+        ),
+        "remaining_budget_usd": float(remaining) if remaining is not None else None,
+        "bucket_level": bucket_level,
+        "degraded": degraded,
+    }

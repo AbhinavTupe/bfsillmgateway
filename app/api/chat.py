@@ -1,8 +1,10 @@
 """Authenticated non-streaming OpenAI-compatible chat endpoints."""
 
 import json
+import math
 import time
 from collections import Counter
+from decimal import Decimal
 from typing import Annotated
 from uuid import uuid4
 
@@ -15,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import AuthenticatedTeam, require_team_key
 from app.audit import AuditEvent, AuditUnavailableError
 from app.core.pii.redactor import PIIError, redact
+from app.core.ratelimit import estimate_cost
 from app.core.routing.classify import classify
 from app.core.routing.router import Sensitivity, eligible_providers
 from app.db.session import get_db_session
@@ -82,6 +85,38 @@ async def create_chat_completion(
         return _audit_unavailable(request)
 
     try:
+        rate_decision = await request.app.state.rate_limiter.check(
+            team.id, team.rpm, team.burst
+        )
+        if not rate_decision.allowed:
+            audit_event.status_code = 429
+            audit_event.error_code = "team_rpm"
+            body = error_response(
+                message="Team limit reached",
+                error_type="rate_limit_exceeded",
+                code="team_rpm",
+                request_id=request.state.request_id,
+            )
+            return JSONResponse(
+                status_code=429,
+                content=body.model_dump(),
+                headers={"Retry-After": str(max(1, math.ceil(rate_decision.retry_after)))},
+            )
+
+        budget_store = request.app.state.budget_store
+        if team.monthly_budget_usd is not None:
+            spend, _ = await budget_store.get_spend(team.id)
+            if spend >= team.monthly_budget_usd:
+                audit_event.status_code = 402
+                audit_event.error_code = "budget_exceeded"
+                body = error_response(
+                    message="Monthly team budget reached",
+                    error_type="budget_exceeded",
+                    code="budget_exceeded",
+                    request_id=request.state.request_id,
+                )
+                return JSONResponse(status_code=402, content=body.model_dump())
+
         messages = [message.model_dump() for message in body.messages]
         try:
             redaction = redact(messages)
@@ -165,6 +200,25 @@ async def create_chat_completion(
         audit_event.provider = result.provider
         audit_event.prompt_tokens = result.prompt_tokens
         audit_event.completion_tokens = result.completion_tokens
+        audit_event.cost_usd = estimate_cost(
+            result.provider,
+            body.model,
+            result.prompt_tokens,
+            result.completion_tokens,
+        )
+        current_spend, _ = await budget_store.add_spend(team.id, audit_event.cost_usd)
+        response_headers = {
+            "X-Gateway-Provider": result.provider,
+            "X-Gateway-Sensitivity": sensitivity.value.upper(),
+            "X-Gateway-Redactions": str(redaction.count),
+            "X-RateLimit-Limit": str(team.rpm),
+            "X-RateLimit-Remaining": str(rate_decision.remaining),
+        }
+        if (
+            team.monthly_budget_usd is not None
+            and current_spend >= team.monthly_budget_usd * Decimal("0.8")
+        ):
+            response_headers["X-Budget-Warning"] = "80%"
         return JSONResponse(
             content={
                 "id": f"chatcmpl-{uuid4().hex}",
@@ -184,11 +238,7 @@ async def create_chat_completion(
                     "total_tokens": result.prompt_tokens + result.completion_tokens,
                 },
             },
-            headers={
-                "X-Gateway-Provider": result.provider,
-                "X-Gateway-Sensitivity": sensitivity.value.upper(),
-                "X-Gateway-Redactions": str(redaction.count),
-            },
+            headers=response_headers,
         )
     finally:
         audit_event.latency_ms = max(0, round((time.perf_counter() - started) * 1000))

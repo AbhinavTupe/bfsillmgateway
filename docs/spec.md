@@ -198,10 +198,10 @@ Why this order: cheap checks (auth, limits) first so abusive traffic is dropped 
 | `POST /v1/chat/completions` | team API key | Chat (JSON or SSE) |
 | `GET /v1/models` | team API key | Models the team can use |
 | `POST /admin/teams` | admin token | Create team with limits, budget |
-| `PATCH /admin/teams/{id}` | admin token | Change limits/budget |
+| `PUT /admin/teams/{id}/limits` | admin token | Change rate limits and monthly USD budget |
+| `GET /admin/teams/{id}/usage` | admin token | Current-month spend, remaining budget, and bucket level |
 | `POST /admin/teams/{id}/keys` | admin token | Create key (plaintext returned once) |
 | `DELETE /admin/keys/{id}` | admin token | Revoke |
-| `GET /admin/usage?team&from&to` | admin token | Tokens and cost |
 | `GET /admin/audit.csv` | admin token | CSV export |
 | `POST /mock/control` | admin token, dev only | Set mock latency/error/down |
 | `GET /health/live`, `/health/ready`, `/metrics` | none (internal network) | Ops |
@@ -223,7 +223,10 @@ Provider is chosen by the gateway. `model` in the request is a logical alias (`d
 | 502 | `upstream_error` | Eligible providers were attempted and all failed with non-timeout errors |
 | 504 | `upstream_timeout` | Eligible providers were attempted but the request deadline was exceeded |
 
-Response headers added: `X-Request-ID`, `X-Gateway-Provider`, `X-Gateway-Sensitivity`, `X-Gateway-Redactions` (count only).
+Response headers added: `X-Request-ID`, `X-Gateway-Provider`, `X-Gateway-Sensitivity`,
+`X-Gateway-Redactions` (count only), and successful-request rate-limit headers
+`X-RateLimit-Limit` and `X-RateLimit-Remaining`. `X-Budget-Warning: 80%` is added when a
+configured monthly budget reaches the 80% warning threshold.
 
 ### 7.3 Streaming and failover
 - Gateway opens the upstream stream and forwards chunks as they arrive.
@@ -273,7 +276,7 @@ Provider secrets are **not** in the database; they come from environment variabl
 | Audit log | Postgres, monthly partitions | Large, append-only, query by time; drop/archive old partitions cheaply |
 | Daily usage | Postgres (upsert) | Reporting |
 | Token buckets | Redis | Atomic, fast, shared |
-| Spend counter (current month) | Redis, reconciled from Postgres | Fast budget check |
+| Spend counter (current month) | Redis; process-local approximate counter when Redis is unavailable | Fast budget check |
 | Key-lookup cache (hash -> team), TTL 60 s | Redis | Avoid a DB hit per request |
 | Circuit-breaker state | In-process per instance (MVP) | Simple; each instance learns on its own. v2: share via Redis |
 
@@ -342,7 +345,7 @@ Known limitation: a crash can lose queued audit rows. Documented; v2 adds a dura
 | No eligible healthy provider at routing time (including all eligible breakers open) | 503 `no_eligible_provider` | Closed for sensitive |
 | Eligible providers attempted and all fail | 502 `upstream_error` for non-timeout failures; 504 `upstream_timeout` when the request deadline is exceeded | n/a |
 | Ollama down | Sensitive requests: 503 (never go to cloud). Standard requests unaffected | Closed |
-| Redis down | Rate limit: degrade to a stricter per-instance in-memory limiter, alert; key cache bypassed (hit Postgres); budget check from Postgres | Open with degraded limits |
+| Redis down | Rate limit: degrade to a stricter per-instance in-memory limiter; budget spend uses an approximate per-process counter that is not shared across instances | Open with degraded limits |
 | Postgres down | Auth cache may serve known keys briefly, but audit cannot be written: **reject requests (503)** because no audit means no service | Closed |
 | PII detector error | Reject with 503 `compliance_check_failed` | Closed |
 | Injection checker error | Do not reject; force `SENSITIVE` and audit metadata about the checker error. If no eligible healthy provider exists, return 503 `no_eligible_provider` | Closed (safe side) |

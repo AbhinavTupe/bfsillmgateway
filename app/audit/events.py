@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 
@@ -20,6 +21,7 @@ class AuditEvent:
     latency_ms: int = 0
     prompt_tokens: int = 0
     completion_tokens: int | None = None
+    cost_usd: Decimal | None = None
     streamed: bool = False
     id: UUID = field(default_factory=uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

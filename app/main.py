@@ -13,6 +13,7 @@ from app.api.health import router as health_router
 from app.api.mock_control import router as mock_control_router
 from app.audit import AuditWriter
 from app.config import get_settings
+from app.core.ratelimit import BudgetStore, TokenBucketLimiter
 from app.db.session import async_session, engine
 from app.logging_setup import configure_logging
 from app.middleware import RequestIdMiddleware
@@ -27,6 +28,10 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        app.state.rate_limiter = TokenBucketLimiter(
+            app.state.redis, fallback_factor=settings.fallback_factor
+        )
+        app.state.budget_store = BudgetStore(app.state.redis)
         try:
             await app.state.audit_writer.start()
             yield

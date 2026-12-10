@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from app.audit.writer import AuditReservation
 from app.config import get_settings
 from app.core.pii.redactor import PIIError
 from app.core.pii.validators import verhoeff_check_digit
+from app.core.ratelimit import LimitDecision
 from app.main import create_app
 from app.providers.base import ChatRequest, ChatResult, ProviderError
 from app.providers.mock import set_mock_settings
@@ -76,6 +78,22 @@ class MemoryAuditWriter:
         return
 
 
+class AllowRateLimiter:
+    async def check(self, _team_id, _rpm, burst) -> LimitDecision:
+        return LimitDecision(True, max(0, burst - 1), 0)
+
+    async def bucket_level(self, _team_id, _rpm, burst) -> int:
+        return burst
+
+
+class MemoryBudgetStore:
+    async def get_spend(self, _team_id) -> tuple[Decimal, bool]:
+        return Decimal("0"), False
+
+    async def add_spend(self, _team_id, cost_usd: Decimal) -> tuple[Decimal, bool]:
+        return cost_usd, False
+
+
 def _install_capturing_providers(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -115,10 +133,13 @@ async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncCli
     monkeypatch.setattr(chat_api, "require_team_key", authenticate_chat)
     app.dependency_overrides[require_team_key] = authenticated_team
     async with app.router.lifespan_context(app):
+        app.state.rate_limiter = AllowRateLimiter()
+        app.state.budget_store = MemoryBudgetStore()
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
             client.audit_writer = audit_writer
+            client.gateway_app = app
             yield client
     app.dependency_overrides.clear()
     set_mock_settings(latency_ms=0, error_rate=0, down=False)
@@ -154,6 +175,9 @@ async def test_chat_completion_shape_and_model_alias(chat_client, model: str) ->
     assert response.headers["X-Gateway-Provider"] == "mock-cloud"
     assert response.headers["X-Gateway-Sensitivity"] == "STANDARD"
     assert response.headers["X-Gateway-Redactions"] == "0"
+    assert response.headers["X-RateLimit-Limit"] == "60"
+    assert 0 <= int(response.headers["X-RateLimit-Remaining"]) < 60
+    assert chat_client.audit_writer.events[-1].cost_usd > 0
 
 
 async def test_pii_is_redacted_before_provider_response_and_logs(
@@ -454,6 +478,126 @@ async def test_full_audit_queue_rejects_before_provider_call(
     assert response.json()["error"]["code"] == "audit_unavailable"
     assert cloud.requests == []
     assert local.requests == []
+
+
+async def test_rate_limit_rejection_is_audited_and_never_calls_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    team = AuthenticatedTeam(id=uuid4(), name="limited", rpm=1, burst=1)
+
+    async def authenticate(_request, _session) -> AuthenticatedTeam:
+        return team
+
+    class OneRequestLimiter:
+        calls = 0
+
+        async def check(self, _team_id, _rpm, _burst) -> LimitDecision:
+            self.calls += 1
+            return LimitDecision(self.calls == 1, 0, 1)
+
+    monkeypatch.setattr(chat_api, "require_team_key", authenticate)
+    chat_client.gateway_app.state.rate_limiter = OneRequestLimiter()
+    cloud, local = _install_capturing_providers(monkeypatch)
+    payload = {
+        "model": "default",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+
+    first = await chat_client.post("/v1/chat/completions", json=payload)
+    second = await chat_client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.json()["error"]["type"] == "rate_limit_exceeded"
+    assert int(second.headers["Retry-After"]) >= 1
+    assert len(cloud.requests) == 1
+    assert local.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 429
+    assert event.error_code == "team_rpm"
+
+
+@pytest.mark.parametrize("current_spend", [Decimal("0.000010"), Decimal("0.000011")])
+async def test_budget_rejection_is_audited_before_provider_call(
+    chat_client,
+    monkeypatch: pytest.MonkeyPatch,
+    current_spend: Decimal,
+) -> None:
+    team = AuthenticatedTeam(
+        id=uuid4(),
+        name="budgeted",
+        monthly_budget_usd=Decimal("0.000010"),
+    )
+
+    async def authenticate(_request, _session) -> AuthenticatedTeam:
+        return team
+
+    class AtBudget:
+        async def get_spend(self, _team_id):
+            return current_spend, False
+
+        async def add_spend(self, *_args):
+            raise AssertionError("Rejected requests must not add spend")
+
+    monkeypatch.setattr(chat_api, "require_team_key", authenticate)
+    chat_client.gateway_app.state.budget_store = AtBudget()
+    cloud, local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 402
+    assert response.json()["error"]["type"] == "budget_exceeded"
+    assert cloud.requests == []
+    assert local.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 402
+    assert event.error_code == "budget_exceeded"
+
+
+async def test_under_budget_request_completes_and_records_cost(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    team = AuthenticatedTeam(
+        id=uuid4(),
+        name="under-budget",
+        monthly_budget_usd=Decimal("0.000375"),
+    )
+
+    async def authenticate(_request, _session) -> AuthenticatedTeam:
+        return team
+
+    class UnderBudget:
+        added_cost: Decimal | None = None
+
+        async def get_spend(self, _team_id):
+            return Decimal("0.000100"), False
+
+        async def add_spend(self, _team_id, cost_usd):
+            self.added_cost = cost_usd
+            return Decimal("0.000300"), False
+
+    budget_store = UnderBudget()
+    monkeypatch.setattr(chat_api, "require_team_key", authenticate)
+    chat_client.gateway_app.state.budget_store = budget_store
+    cloud, _local = _install_capturing_providers(monkeypatch)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(cloud.requests) == 1
+    assert response.headers["X-Budget-Warning"] == "80%"
+    assert budget_store.added_cost == Decimal("0.000300")
+    assert chat_client.audit_writer.events[-1].cost_usd == Decimal("0.000300")
 
 
 async def test_failed_audit_flush_rejects_before_provider_call(

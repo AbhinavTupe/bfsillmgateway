@@ -2,6 +2,7 @@
 
 import hmac
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
@@ -21,6 +22,9 @@ class AuthenticatedTeam:
     id: UUID
     name: str
     key_prefix: str = ""
+    rpm: int = 60
+    burst: int = 60
+    monthly_budget_usd: Decimal | None = None
 
 
 def _bearer_token(request: Request) -> str:
@@ -71,4 +75,11 @@ async def require_team_key(
     team: Team | None = await teams.get_by_id(session, api_key.team_id)
     if team is None:
         _raise_authentication_error(admin=False)
-    return AuthenticatedTeam(id=team.id, name=team.name, key_prefix=api_key.prefix)
+    return AuthenticatedTeam(
+        id=team.id,
+        name=team.name,
+        key_prefix=api_key.prefix,
+        rpm=team.rpm,
+        burst=team.burst,
+        monthly_budget_usd=team.monthly_budget_usd,
+    )

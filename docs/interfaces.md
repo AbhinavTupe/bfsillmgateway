@@ -1,8 +1,8 @@
 # Contributor interfaces
 
 The provider interface below is implemented from spec section 18. Streaming remains part of the
-provider contract but is not exposed by the current chat endpoint. The remaining contracts are
-proposals and are outside this task.
+provider contract but is not exposed by the current chat endpoint. Rate limiting and monthly spend
+tracking are also implemented; the other contracts remain proposals.
 
 ## `providers/base.py` (Contributor A)
 
@@ -87,9 +87,9 @@ it does not retry or fall back.
 
 `app.audit.AuditEvent` contains metadata only: event ID/time, request and team IDs, API-key
 prefix, model alias, provider, sensitivity, redaction counts by type, final status/error code,
-latency, token counts, and streaming state. It deliberately has no prompt, response, or matched
-PII fields. `AuditWriter.reserve(event)` reserves bounded capacity after authentication and
-before routing/provider calls; `complete(reservation)` queues the finalized event. The writer
+latency, token counts, estimated `cost_usd`, and streaming state. It deliberately has no prompt,
+response, or matched PII fields. `AuditWriter.reserve(event)` reserves bounded capacity after
+authentication and before routing/provider calls; `complete(reservation)` queues the finalized event. The writer
 persists asynchronously in batches and stops after a failed batch, causing subsequent chat
 requests to fail closed with `503 audit_unavailable`.
 
@@ -104,7 +104,9 @@ the admin bearer token and never accept team API keys.
 @dataclass
 class LimitDecision:
     allowed: bool
+    remaining: int
     retry_after: float
+    degraded: bool = False
 
 async def check(team_id: UUID, rpm: int, burst: int) -> LimitDecision: ...
 ```

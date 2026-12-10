@@ -1,13 +1,38 @@
 """Fixtures for Postgres-backed integration tests."""
 
+import asyncio
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.config import get_settings
 from app.main import create_app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def require_redis() -> None:
+    redis_url = get_settings().redis_url
+    address = urlsplit(redis_url)
+    host_port = f"{address.hostname or 'localhost'}:{address.port or 6379}"
+
+    async def ping_redis() -> None:
+        redis = Redis.from_url(redis_url, decode_responses=True)
+        try:
+            await redis.ping()
+        except (RedisError, OSError, TimeoutError):
+            pytest.fail(
+                f"Redis not reachable at {host_port}; run docker compose up -d redis",
+                pytrace=False,
+            )
+        finally:
+            await redis.aclose()
+
+    asyncio.run(ping_redis())
 
 
 @pytest.fixture
