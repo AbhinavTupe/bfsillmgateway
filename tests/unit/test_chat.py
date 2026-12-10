@@ -118,6 +118,7 @@ def _install_capturing_providers(
 async def chat_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncClient]:
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
     monkeypatch.setenv("ENVIRONMENT", "dev")
+    monkeypatch.setenv("MOCK_CONTROL_ENABLED", "true")
     get_settings.cache_clear()
     set_mock_settings(latency_ms=0, error_rate=0, down=False)
     app = create_app()
@@ -462,6 +463,9 @@ async def test_provider_error_is_audited_with_final_status(
     assert event.provider == "mock-cloud"
     assert event.status_code == 502
     assert event.error_code == "upstream_error"
+    assert event.attempts == 1
+    assert event.providers_tried == ["mock-cloud"]
+    assert local.requests == []
 
 
 async def test_sensitive_client_hint_uses_local_provider(
@@ -578,7 +582,7 @@ async def test_models_returns_logical_aliases(chat_client) -> None:
     assert [model["id"] for model in response.json()["data"]] == ["default", "fast"]
 
 
-async def test_mock_failure_toggle_returns_upstream_error(chat_client) -> None:
+async def test_mock_failure_toggle_fails_over_to_healthy_local(chat_client) -> None:
     control = await chat_client.post(
         "/mock/control",
         headers={"Authorization": "Bearer test-admin-token"},
@@ -591,9 +595,194 @@ async def test_mock_failure_toggle_returns_upstream_error(chat_client) -> None:
 
     assert control.status_code == 200
     assert control.json()["down"] is True
+    assert response.status_code == 200
+    assert response.headers["X-Gateway-Provider"] == "mock-local"
+    assert response.headers["X-Gateway-Attempts"] == "1"
+
+
+async def test_retry_success_reports_total_attempts(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
+    get_settings.cache_clear()
+    cloud, _local = _install_capturing_providers(monkeypatch)
+    original_complete = cloud.complete
+    calls = 0
+
+    async def fail_once(req: ChatRequest) -> ChatResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ProviderError("temporary", retryable=True, status=503)
+        return await original_complete(req)
+
+    monkeypatch.setattr(cloud, "complete", fail_once)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Gateway-Provider"] == "mock-cloud"
+    assert response.headers["X-Gateway-Attempts"] == "2"
+    assert calls == 2
+
+
+async def test_retry_exhaustion_fails_over_only_to_eligible_provider(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
+    get_settings.cache_clear()
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    async def fail(_req: ChatRequest) -> ChatResult:
+        raise ProviderError("temporary", retryable=True, status=503)
+
+    monkeypatch.setattr(cloud, "complete", fail)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Gateway-Provider"] == "mock-local"
+    assert response.headers["X-Gateway-Attempts"] == "3"
+    assert len(local.requests) == 1
+
+
+async def test_sensitive_provider_failure_never_calls_cloud(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
+    get_settings.cache_clear()
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    async def fail(_req: ChatRequest) -> ChatResult:
+        raise ProviderError("temporary", retryable=True, status=503)
+
+    monkeypatch.setattr(local, "complete", fail)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "sensitive"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+    assert response.headers["X-Request-ID"]
+    assert cloud.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 502
+    assert event.error_code == "upstream_error"
+    assert event.attempts == 2
+    assert event.providers_tried == ["mock-local"]
+
+
+async def test_sensitive_open_local_breaker_never_calls_cloud(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    breaker = chat_client.gateway_app.state.circuit_breakers.get("mock-local")
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure()
+
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "sensitive"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
     assert response.status_code == 503
-    assert response.json()["error"]["type"] == "no_eligible_provider"
-    assert response.json()["error"]["request_id"] == response.headers["X-Request-ID"]
+    assert response.json()["error"]["code"] == "no_eligible_provider"
+    assert local.requests == []
+    assert cloud.requests == []
+
+
+async def test_retry_attempts_reuse_only_redacted_messages(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
+    get_settings.cache_clear()
+    _cloud, local = _install_capturing_providers(monkeypatch)
+    raw_pan = "ABCPH1234D"
+    observed: list[list[dict]] = []
+    calls = 0
+
+    async def fail_once(req: ChatRequest) -> ChatResult:
+        nonlocal calls
+        calls += 1
+        observed.append(req.messages)
+        if calls == 1:
+            raise ProviderError("temporary", retryable=True, status=503)
+        return ChatResult("ok", 1, 1, "stop", "mock-local")
+
+    monkeypatch.setattr(local, "complete", fail_once)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "sensitive"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": f"Verify PAN {raw_pan}"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(observed) == 2
+    assert all(raw_pan not in str(messages) for messages in observed)
+    assert all("[PAN_1]" in messages[-1]["content"] for messages in observed)
+
+
+async def test_open_breakers_return_no_eligible_provider_without_call(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud, local = _install_capturing_providers(monkeypatch)
+    breakers = chat_client.gateway_app.state.circuit_breakers
+    for name in ("mock-cloud", "mock-local"):
+        breaker = breakers.get(name)
+        for _ in range(breaker.failure_threshold):
+            breaker.record_failure()
+
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "no_eligible_provider"
+    assert cloud.requests == []
+    assert local.requests == []
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 503
+    assert event.error_code == "no_eligible_provider"
+    assert event.attempts == 0
+    assert event.providers_tried == []
+
+
+async def test_provider_timeout_maps_to_upstream_timeout(
+    chat_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROVIDER_BACKOFF_BASE_SECONDS", "0")
+    get_settings.cache_clear()
+    cloud, local = _install_capturing_providers(monkeypatch)
+
+    async def timeout(_req: ChatRequest) -> ChatResult:
+        raise TimeoutError
+
+    monkeypatch.setattr(cloud, "complete", timeout)
+    monkeypatch.setattr(local, "complete", timeout)
+    response = await chat_client.post(
+        "/v1/chat/completions",
+        headers={"x-gateway-sensitivity": "sensitive"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    event = chat_client.audit_writer.events[-1]
+    assert event.status_code == 504
+    assert event.error_code == "upstream_timeout"
+    assert event.attempts == 2
+    assert event.providers_tried == ["mock-local"]
 
 
 async def test_mock_latency_setting_is_applied(chat_client) -> None:

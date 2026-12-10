@@ -1,0 +1,138 @@
+"""Provider retry execution with full-jitter backoff and an overall deadline."""
+
+import asyncio
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+import httpx
+
+from app.core.resilience.circuit_breaker import CircuitBreaker, CircuitState
+from app.providers.base import ChatRequest, ChatResult, Provider, ProviderError
+
+
+@dataclass(frozen=True)
+class ProviderExecution:
+    result: ChatResult | None
+    error: ProviderError | None
+    attempts: int
+    admitted: bool
+    deadline_exceeded: bool = False
+    timed_out: bool = False
+
+
+async def execute_with_retries(
+    provider: Provider,
+    request: ChatRequest,
+    breaker: CircuitBreaker,
+    *,
+    max_attempts: int,
+    backoff_base_seconds: float,
+    backoff_cap_seconds: float,
+    per_attempt_timeout_seconds: float,
+    deadline: float,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    random_value: Callable[[], float] = random.random,
+    clock: Callable[[], float] = time.monotonic,
+) -> ProviderExecution:
+    if not 1 <= max_attempts <= 2:
+        raise ValueError("max_attempts must be one or two")
+    if deadline - clock() <= 0:
+        return ProviderExecution(
+            None,
+            ProviderError("Provider request timed out", retryable=True),
+            0,
+            True,
+            deadline_exceeded=True,
+        )
+    if not breaker.acquire():
+        return ProviderExecution(None, None, 0, False)
+
+    attempts = 0
+    try:
+        while attempts < max_attempts:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return ProviderExecution(
+                    None,
+                    ProviderError("Provider request timed out", retryable=True),
+                    attempts,
+                    True,
+                    deadline_exceeded=True,
+                )
+
+            attempts += 1
+            failure: ProviderError | None = None
+            timed_out = False
+            try:
+                result = await asyncio.wait_for(
+                    provider.complete(request),
+                    timeout=min(per_attempt_timeout_seconds, remaining),
+                )
+            except ProviderError as error:
+                failure = error
+                timed_out = error.status in (408, 504)
+            except (TimeoutError, httpx.TimeoutException):
+                failure = ProviderError("Provider request timed out", retryable=True)
+                timed_out = True
+            except (ConnectionError, OSError, httpx.NetworkError):
+                failure = ProviderError("Provider connection failed", retryable=True)
+
+            if failure is None:
+                breaker.record_success()
+                return ProviderExecution(result, None, attempts, True)
+
+            breaker.record_failure()
+            if not is_retryable_provider_error(failure):
+                return ProviderExecution(None, failure, attempts, True, timed_out=timed_out)
+            if attempts >= max_attempts or breaker.state is CircuitState.OPEN:
+                return ProviderExecution(None, failure, attempts, True, timed_out=timed_out)
+
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return ProviderExecution(
+                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                )
+            jitter = full_jitter_delay(
+                base_seconds=backoff_base_seconds,
+                cap_seconds=backoff_cap_seconds,
+                attempt=attempts - 1,
+                random_value=random_value,
+            )
+            delay = max(jitter, failure.retry_after or 0.0)
+            if delay >= remaining:
+                await sleep(remaining)
+                return ProviderExecution(
+                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                )
+            await sleep(delay)
+            if clock() >= deadline:
+                return ProviderExecution(
+                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                )
+
+        return ProviderExecution(None, None, attempts, True)
+    except asyncio.CancelledError:
+        breaker.abandon()
+        raise
+
+
+def is_retryable_provider_error(error: ProviderError) -> bool:
+    return error.retryable and (
+        error.status is None or error.status == 429 or error.status >= 500
+    )
+
+
+def full_jitter_delay(
+    *,
+    base_seconds: float,
+    cap_seconds: float,
+    attempt: int,
+    random_value: Callable[[], float] = random.random,
+) -> float:
+    """Return one full-jitter delay for a zero-based retry number."""
+    if base_seconds < 0 or cap_seconds <= 0 or attempt < 0:
+        raise ValueError("Backoff settings and attempt number must be non-negative")
+    ceiling = min(cap_seconds, base_seconds * (2**attempt))
+    return min(1.0, max(0.0, random_value())) * ceiling

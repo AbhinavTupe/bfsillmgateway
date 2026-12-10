@@ -75,13 +75,14 @@ def classify(
 def eligible_providers(
     sensitivity: Sensitivity,
     registry: ProviderRegistry,
+    breakers: CircuitBreakerRegistry,
 ) -> list[Provider]: ...
 ```
 
-`eligible_providers` skips disabled providers and preserves the standard ordering
-`mock-cloud`, then `mock-local`. Sensitive requests include only providers marked local or
-approved. The chat endpoint currently checks health and calls only the first eligible provider;
-it does not retry or fall back.
+`eligible_providers` skips disabled providers and open breakers and preserves the standard
+ordering `mock-cloud`, then `mock-local`. Sensitive requests include only providers marked
+local or approved. Chat checks health, executes with bounded retries, and fails over only within
+that returned eligible list. A half-open breaker admits one concurrent probe.
 
 `core/injection.check(messages)` returns an `InjectionResult` with action (`none`, `flagged`, or
 `blocked`), stable `rule_ids`, and weighted `score`. The chat endpoint runs it after rate-limit
@@ -94,18 +95,19 @@ provider selection.
 
 `app.audit.AuditEvent` contains metadata only: event ID/time, request and team IDs, API-key
 prefix, model alias, provider, sensitivity, redaction counts by type, final status/error code,
-latency, token counts, estimated `cost_usd`, and streaming state. It deliberately has no prompt,
+latency, token counts, estimated `cost_usd`, streaming state, total `attempts`, and ordered
+`providers_tried` names (each provider listed once, even when retried). It deliberately has no prompt,
 response, or matched PII fields. `AuditWriter.reserve(event)` reserves bounded capacity after
-authentication and before routing/provider calls; `complete(reservation)` queues the finalized event. The writer
-persists asynchronously in batches and stops after a failed batch, causing subsequent chat
-requests to fail closed with `503 audit_unavailable`.
+authentication and before routing/provider calls; `complete(reservation)` queues the finalized
+event. The writer persists asynchronously in batches and stops after a failed batch, causing
+subsequent chat requests to fail closed with `503 audit_unavailable`.
 
 Admins use `GET /admin/audit` for paginated JSON and `GET /admin/audit/export.csv` for a
 chunked CSV export. Both accept `team_id`, `from`, `to`, `sensitivity`, `limit` (maximum 1000),
 and `offset`; CSV exports all matching rows unless `limit` is supplied. Admin routes require
-the admin bearer token and never accept team API keys. The final audit columns are
-`injection_action` and `injection_rule_ids`, after the existing `cost_usd` column. Neither prompt
-text nor matched fragments are stored.
+the admin bearer token and never accept team API keys. The final audit columns are `injection_action`, `injection_rule_ids`, `attempts`, and
+`providers_tried`, after the existing `cost_usd` column. Neither prompt text nor matched
+fragments are stored.
 
 ## `core/ratelimit/token_bucket.py` (Contributor B)
 

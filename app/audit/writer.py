@@ -149,6 +149,8 @@ class AuditWriter:
                         cost_usd=event.cost_usd,
                         injection_action=event.injection_action,
                         injection_rule_ids=event.injection_rule_ids,
+                        attempts=event.attempts,
+                        providers_tried=event.providers_tried,
                     )
                     for event in events
                 ]

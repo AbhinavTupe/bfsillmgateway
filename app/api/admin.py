@@ -49,6 +49,8 @@ _AUDIT_COLUMNS = (
     "cost_usd",
     "injection_action",
     "injection_rule_ids",
+    "attempts",
+    "providers_tried",
 )
 
 
@@ -103,6 +105,8 @@ def _event_data(event: AuditEventRecord) -> dict[str, object]:
         "cost_usd": float(event.cost_usd) if event.cost_usd is not None else None,
         "injection_action": event.injection_action,
         "injection_rule_ids": event.injection_rule_ids,
+        "attempts": event.attempts,
+        "providers_tried": event.providers_tried,
     }
 
 
@@ -149,7 +153,7 @@ async def export_audit_events(
                 values = _event_data(event)
                 row = [
                     json.dumps(values[column], sort_keys=True, separators=(",", ":"))
-                    if column in ("redaction_types", "injection_rule_ids")
+                    if column in ("redaction_types", "injection_rule_ids", "providers_tried")
                     else values[column]
                     for column in _AUDIT_COLUMNS
                 ]

@@ -36,6 +36,10 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 26 | Initial prompt-injection detector | Deterministic, bounded rule-based checks | Network service or ML classifier | Keep the MVP auditable, predictable, and dependency-free; this is a heuristic first line, not a guarantee |
 | 27 | Injection response policy | Default to `block` at the configured score; support `flag` and `off` modes | Always block every match or always allow matches | Separate strong combined signals from lower-confidence matches; flagged requests remain SENSITIVE |
 | 28 | Injection checker failure | Force SENSITIVE routing, audit generic metadata, and do not reject solely for checker failure | Treat failure as clean or automatically block | Preserve availability only through local/approved providers; never fail open to cloud |
+| 29 | Breaker failure policy | Open after the configured number of consecutive failures | Also apply the spec's >50% over 20 calls rolling rule | Keep this task's breaker rule simple; defer the rolling-rate rule |
+| 30 | Final provider-attempt timeout | Return 504 `upstream_timeout` after the final attempt times out | Return 502 unless the overall request deadline expires | Treat a provider timeout as an upstream timeout while preserving the stable API error code |
+| 31 | Retry backoff | Exponential full jitter: `random(0, min(cap, base * 2^n))` | Fixed or equal-jitter delay | Spread retry load and follow the spec formula |
+| 32 | Resilience breaker scope | One in-memory breaker registry per application instance; development-only reset for mock providers | Shared state or a production reset endpoint | Keep MVP state local and constrain operational controls to development |
 
 ## Resolved questions (from spec section 21)
 

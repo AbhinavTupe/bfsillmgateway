@@ -36,6 +36,8 @@ AUDIT_COLUMNS = [
     "cost_usd",
     "injection_action",
     "injection_rule_ids",
+    "attempts",
+    "providers_tried",
 ]
 
 
@@ -104,6 +106,8 @@ async def test_audit_privacy_csv_filters_and_admin_auth(client, admin_token):
     assert row["sensitivity"] == "SENSITIVE"
     assert row["redaction_types"] == {"PAN": 1}
     assert row["provider"] == "mock-local"
+    assert row["attempts"] == 1
+    assert row["providers_tried"] == ["mock-local"]
     assert row["created_at"].endswith("Z")
 
     json_text = repr(rows)
@@ -121,6 +125,7 @@ async def test_audit_privacy_csv_filters_and_admin_auth(client, admin_token):
     assert parsed[0] == AUDIT_COLUMNS
     assert len(parsed) == 2
     assert parsed[1][2] == "'=SUM(1,1)"
+    assert parsed[1][-2:] == ["1", '["mock-local"]']
     assert raw_pan not in exported.text
     assert "[PAN_1]" not in exported.text
     assert "Mock response" not in exported.text
@@ -192,6 +197,8 @@ async def test_audit_export_streams_chunks_and_schema(client, admin_token):
                     completion_tokens=1,
                     streamed=False,
                     cost_usd=None,
+                    attempts=2,
+                    providers_tried=["mock-cloud", "mock-cloud"],
                 )
                 for index in range(205)
             ]
@@ -207,6 +214,7 @@ async def test_audit_export_streams_chunks_and_schema(client, admin_token):
     rows = list(csv.reader(io.StringIO("".join(chunks))))
     assert rows[0] == AUDIT_COLUMNS
     assert len(rows) == 206
+    assert rows[1][-2:] == ["2", '["mock-cloud","mock-cloud"]']
     async with engine.connect() as connection:
         indexes = await connection.run_sync(
             lambda sync_connection: inspect(sync_connection).get_indexes("audit_events")

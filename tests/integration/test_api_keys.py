@@ -165,6 +165,10 @@ async def test_migration_indexes_are_present():
                 "api_keys"
             )
         )
+        revision_result = await connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        )
+        current_revision = revision_result.scalar_one()
 
     index_names = {index["name"] for index in indexes}
     constraint_names = {constraint["name"] for constraint in constraints}
@@ -194,5 +198,8 @@ async def test_migration_indexes_are_present():
         "cost_usd",
         "injection_action",
         "injection_rule_ids",
+        "attempts",
+        "providers_tried",
     } == {column["name"] for column in audit_columns}
+    assert current_revision == "20261210_0005"
     await engine.dispose()
