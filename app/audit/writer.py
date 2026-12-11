@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit.events import AuditEvent
 from app.db.models import AuditEventRecord
+from app.metrics import safe_record
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +33,12 @@ class AuditWriter:
         queue_size: int,
         batch_size: int,
         flush_interval_seconds: float,
+        metrics: object | None = None,
     ) -> None:
         if queue_size < 1 or batch_size < 1 or flush_interval_seconds <= 0:
             raise ValueError("Audit writer limits must be positive")
         self._session_factory = session_factory
+        self._metrics = metrics
         self._batch_size = batch_size
         self._flush_interval_seconds = flush_interval_seconds
         self._queue: asyncio.Queue[AuditEvent] = asyncio.Queue(maxsize=queue_size)
@@ -43,6 +46,7 @@ class AuditWriter:
         self._failed = False
         self._stopping = False
         self._task: asyncio.Task[None] | None = None
+        safe_record(self._metrics, "record_audit_queue_depth", 0)
 
     @property
     def last_flush_failed(self) -> bool:
@@ -61,6 +65,7 @@ class AuditWriter:
         if not self.available or self._reserved_count >= self._queue.maxsize:
             raise AuditUnavailableError
         self._reserved_count += 1
+        safe_record(self._metrics, "record_audit_queue_depth", self._reserved_count)
         return AuditReservation(event)
 
     def complete(self, reservation: AuditReservation) -> None:
@@ -68,6 +73,7 @@ class AuditWriter:
             return
         reservation.completed = True
         self._queue.put_nowait(reservation.event)
+        safe_record(self._metrics, "record_audit_queue_depth", self._reserved_count)
 
     async def start(self) -> None:
         if self._task is not None:
@@ -78,6 +84,7 @@ class AuditWriter:
                 await session.execute(text("SELECT 1"))
         except (SQLAlchemyError, OSError):
             self._failed = True
+            safe_record(self._metrics, "record_audit_write_failure")
             logger.exception("Audit database health check failed")
         self._task = asyncio.create_task(self._run(), name="audit-writer")
 
@@ -121,9 +128,11 @@ class AuditWriter:
                 await self._flush(batch)
             except (SQLAlchemyError, OSError):
                 self._failed = True
+                safe_record(self._metrics, "record_audit_write_failure")
                 logger.exception("Audit batch flush failed")
                 return
             self._reserved_count -= len(batch)
+            safe_record(self._metrics, "record_audit_queue_depth", self._reserved_count)
 
     async def _flush(self, events: list[AuditEvent]) -> None:
         async with self._session_factory() as session:

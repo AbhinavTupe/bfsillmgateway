@@ -30,9 +30,11 @@ from app.core.resilience import (
     execute_with_retries,
     is_retryable_provider_error,
 )
+from app.core.resilience.retry import ProviderExecution, StreamExecution
 from app.core.routing.classify import classify
 from app.core.routing.router import Sensitivity, eligible_providers
 from app.db.session import get_db_session
+from app.metrics import safe_record
 from app.providers.base import ChatRequest, ProviderError, ProviderStreamChunk
 from app.providers.registry import registry
 from app.schemas.errors import error_response
@@ -44,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 
 def _invalid_request(request: Request, message: str) -> JSONResponse:
+    request.state.metrics_outcome = "invalid_request"
     body = error_response(
         message=message,
         error_type="invalid_request",
@@ -54,6 +57,7 @@ def _invalid_request(request: Request, message: str) -> JSONResponse:
 
 
 def _audit_unavailable(request: Request) -> JSONResponse:
+    request.state.metrics_outcome = "audit_unavailable"
     body = error_response(
         message="Audit logging is unavailable",
         error_type="audit_unavailable",
@@ -61,6 +65,34 @@ def _audit_unavailable(request: Request) -> JSONResponse:
         request_id=request.state.request_id,
     )
     return JSONResponse(status_code=503, content=body.model_dump())
+
+
+def _record_provider_execution(
+    request: Request,
+    provider_name: str,
+    execution: ProviderExecution | StreamExecution,
+    *,
+    succeeded: bool,
+) -> None:
+    if not execution.admitted:
+        safe_record(
+            request.app.state.metrics,
+            "record_provider_attempt",
+            provider_name,
+            "skipped_breaker_open",
+        )
+        return
+    if execution.attempts == 0:
+        return
+
+    metrics = request.app.state.metrics
+    request.state.metrics_provider = provider_name
+    if execution.attempt_results:
+        for result in execution.attempt_results:
+            safe_record(metrics, "record_provider_attempt", provider_name, result)
+    else:
+        result = "ok" if succeeded else "timeout"
+        safe_record(metrics, "record_provider_attempt", provider_name, result)
 
 
 def _sse_data(payload: dict[str, object] | str) -> str:
@@ -98,6 +130,9 @@ async def create_chat_completion(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> Response:
     started = time.perf_counter()
+    request.state.metrics_sensitivity = "unknown"
+    request.state.metrics_provider = "none"
+    request.state.metrics_stream = False
     try:
         raw_body = await request.body()
         payload = json.loads(raw_body)
@@ -107,6 +142,7 @@ async def create_chat_completion(
 
     if body.model not in _MODEL_ALIASES:
         return _invalid_request(request, "Unknown model alias")
+    request.state.metrics_stream = body.stream
 
     try:
         team = await require_team_key(request, session)
@@ -130,7 +166,11 @@ async def create_chat_completion(
         rate_decision = await request.app.state.rate_limiter.check(
             team.id, team.rpm, team.burst
         )
+        if rate_decision.degraded:
+            safe_record(request.app.state.metrics, "record_rate_limit_fallback")
         if not rate_decision.allowed:
+            request.state.metrics_outcome = "rate_limited"
+            safe_record(request.app.state.metrics, "record_rate_limited")
             audit_event.status_code = 429
             audit_event.error_code = "team_rpm"
             body = error_response(
@@ -153,6 +193,8 @@ async def create_chat_completion(
         if team.monthly_budget_usd is not None:
             spend, _ = await budget_store.get_spend(team.id)
             if spend >= team.monthly_budget_usd:
+                request.state.metrics_outcome = "budget_exceeded"
+                safe_record(request.app.state.metrics, "record_budget_exceeded")
                 audit_event.status_code = 402
                 audit_event.error_code = "budget_exceeded"
                 body = error_response(
@@ -177,7 +219,11 @@ async def create_chat_completion(
             injection_flagged = True
         audit_event.injection_action = injection_result.action
         audit_event.injection_rule_ids = list(injection_result.rule_ids)
+        safe_record(
+            request.app.state.metrics, "record_injection", injection_result.action
+        )
         if injection_result.action == "blocked":
+            request.state.metrics_outcome = "injection_blocked"
             audit_event.status_code = 400
             audit_event.error_code = "prompt_injection_blocked"
             body = error_response(
@@ -192,6 +238,7 @@ async def create_chat_completion(
         try:
             redaction = redact(messages)
         except PIIError:
+            request.state.metrics_outcome = "compliance_check_failed"
             audit_event.status_code = 503
             audit_event.error_code = "compliance_check_failed"
             body = error_response(
@@ -208,6 +255,11 @@ async def create_chat_completion(
 
         audit_event.redaction_count = redaction.count
         audit_event.redaction_types = dict(Counter(finding.type for finding in redaction.findings))
+        safe_record(
+            request.app.state.metrics,
+            "record_redactions",
+            [finding.type for finding in redaction.findings],
+        )
 
         hint_value = request.headers.get("x-gateway-sensitivity", "").strip().lower()
         try:
@@ -222,6 +274,7 @@ async def create_chat_completion(
                 client_hint=client_hint,
             )
         except (TypeError, ValueError):
+            request.state.metrics_outcome = "compliance_check_failed"
             audit_event.status_code = 503
             audit_event.error_code = "compliance_check_failed"
             body = error_response(
@@ -237,10 +290,25 @@ async def create_chat_completion(
             )
 
         audit_event.sensitivity = sensitivity.value.upper()
+        request.state.metrics_sensitivity = (
+            "sensitive"
+            if sensitivity is Sensitivity.SENSITIVE
+            else "normal"
+        )
         settings = get_settings()
         breakers = request.app.state.circuit_breakers
         deadline = time.monotonic() + settings.provider_request_deadline_seconds
-        eligible = eligible_providers(sensitivity, registry, breakers)
+        eligible = eligible_providers(
+            sensitivity,
+            registry,
+            breakers,
+            on_breaker_open=lambda provider: safe_record(
+                request.app.state.metrics,
+                "record_provider_attempt",
+                provider.name,
+                "skipped_breaker_open",
+            ),
+        )
         healthy_eligible = []
         health_timeout = False
         for candidate in eligible:
@@ -259,6 +327,7 @@ async def create_chat_completion(
         if not healthy_eligible:
             status_code = 504 if health_timeout else 503
             error_code = "upstream_timeout" if health_timeout else "no_eligible_provider"
+            request.state.metrics_outcome = error_code
             message = (
                 "The upstream provider timed out"
                 if health_timeout
@@ -301,6 +370,7 @@ async def create_chat_completion(
             last_error: ProviderError | None = None
             deadline_exceeded = False
             last_timed_out = False
+            last_attempted_provider: str | None = None
             for provider in healthy_eligible:
                 execution = await execute_stream_with_retries(
                     provider,
@@ -312,6 +382,21 @@ async def create_chat_completion(
                     per_attempt_timeout_seconds=settings.provider_attempt_timeout_seconds,
                     deadline=deadline,
                 )
+                _record_provider_execution(
+                    request,
+                    provider.name,
+                    execution,
+                    succeeded=execution.iterator is not None,
+                )
+                if execution.attempts:
+                    if last_attempted_provider is not None:
+                        safe_record(
+                            request.app.state.metrics,
+                            "record_failover",
+                            last_attempted_provider,
+                            provider.name,
+                        )
+                    last_attempted_provider = provider.name
                 if not execution.admitted:
                     continue
                 attempts += execution.attempts
@@ -338,14 +423,17 @@ async def create_chat_completion(
                     status_code = 504
                     error_code = "upstream_timeout"
                     message = "The upstream provider timed out"
+                    request.state.metrics_outcome = "upstream_timeout"
                 elif attempts == 0:
                     status_code = 503
                     error_code = "no_eligible_provider"
                     message = "No eligible provider is available"
+                    request.state.metrics_outcome = "no_eligible_provider"
                 else:
                     status_code = 502
                     error_code = "upstream_error"
                     message = "The upstream provider failed"
+                    request.state.metrics_outcome = "upstream_error"
                 audit_event.status_code = status_code
                 audit_event.error_code = error_code
                 body = error_response(
@@ -371,6 +459,8 @@ async def create_chat_completion(
             audit_event.status_code = 200
             audit_event.error_code = None
             audit_event.provider = provider_name
+            request.state.metrics_provider = provider_name
+            request.state.metrics_outcome = "ok"
             stream_breaker = breakers.get(provider_name)
             response_headers = {
                 "X-Gateway-Provider": provider_name,
@@ -390,6 +480,7 @@ async def create_chat_completion(
                 finish_reason = "stop"
                 stream_error: tuple[str, str] | None = None
                 completed = False
+                first_content_seen = False
                 try:
                     yield _sse_data(
                         _completion_chunk(
@@ -412,6 +503,13 @@ async def create_chat_completion(
                         else:
                             content = current_chunk
                         if content:
+                            if not first_content_seen:
+                                safe_record(
+                                    request.app.state.metrics,
+                                    "observe_stream_ttfb",
+                                    time.perf_counter() - started,
+                                )
+                                first_content_seen = True
                             yield _sse_data(
                                 _completion_chunk(
                                     completion_id=completion_id,
@@ -479,6 +577,7 @@ async def create_chat_completion(
                             "The upstream provider failed while streaming",
                         )
                         audit_event.error_code = "stream_interrupted"
+                        request.state.metrics_outcome = "stream_interrupted"
                         yield _sse_data(
                             {
                                 "error": {
@@ -492,6 +591,7 @@ async def create_chat_completion(
                     yield _sse_data("[DONE]")
                 except asyncio.CancelledError:
                     audit_event.error_code = "client_disconnected"
+                    request.state.metrics_outcome = "client_disconnected"
                     stream_breaker.abandon()
                 finally:
                     try:
@@ -521,6 +621,26 @@ async def create_chat_completion(
                             prompt_tokens,
                             completion_tokens,
                         )
+                        safe_record(
+                            request.app.state.metrics,
+                            "record_usage",
+                            provider_name,
+                            "prompt",
+                            prompt_tokens,
+                        )
+                        safe_record(
+                            request.app.state.metrics,
+                            "record_usage",
+                            provider_name,
+                            "completion",
+                            completion_tokens,
+                        )
+                        safe_record(
+                            request.app.state.metrics,
+                            "record_cost",
+                            provider_name,
+                            float(audit_event.cost_usd),
+                        )
                         await budget_store.add_spend(team.id, audit_event.cost_usd)
                     finally:
                         audit_event.latency_ms = max(
@@ -541,6 +661,7 @@ async def create_chat_completion(
         last_error: ProviderError | None = None
         deadline_exceeded = False
         last_timed_out = False
+        last_attempted_provider = None
         for provider in healthy_eligible:
             execution = await execute_with_retries(
                 provider,
@@ -552,6 +673,21 @@ async def create_chat_completion(
                 per_attempt_timeout_seconds=settings.provider_attempt_timeout_seconds,
                 deadline=deadline,
             )
+            _record_provider_execution(
+                request,
+                provider.name,
+                execution,
+                succeeded=execution.result is not None,
+            )
+            if execution.attempts:
+                if last_attempted_provider is not None:
+                    safe_record(
+                        request.app.state.metrics,
+                        "record_failover",
+                        last_attempted_provider,
+                        provider.name,
+                    )
+                last_attempted_provider = provider.name
             if not execution.admitted:
                 continue
             attempts += execution.attempts
@@ -576,14 +712,17 @@ async def create_chat_completion(
                 status_code = 504
                 error_code = "upstream_timeout"
                 message = "The upstream provider timed out"
+                request.state.metrics_outcome = "upstream_timeout"
             elif attempts == 0:
                 status_code = 503
                 error_code = "no_eligible_provider"
                 message = "No eligible provider is available"
+                request.state.metrics_outcome = "no_eligible_provider"
             else:
                 status_code = 502
                 error_code = "upstream_error"
                 message = "The upstream provider failed"
+                request.state.metrics_outcome = "upstream_error"
             audit_event.status_code = status_code
             audit_event.error_code = error_code
             body = error_response(
@@ -601,6 +740,8 @@ async def create_chat_completion(
         audit_event.status_code = 200
         audit_event.error_code = None
         audit_event.provider = result.provider
+        request.state.metrics_provider = result.provider
+        request.state.metrics_outcome = "ok"
         audit_event.prompt_tokens = result.prompt_tokens
         audit_event.completion_tokens = result.completion_tokens
         audit_event.cost_usd = estimate_cost(
@@ -608,6 +749,26 @@ async def create_chat_completion(
             body.model,
             result.prompt_tokens,
             result.completion_tokens,
+        )
+        safe_record(
+            request.app.state.metrics,
+            "record_usage",
+            result.provider,
+            "prompt",
+            result.prompt_tokens,
+        )
+        safe_record(
+            request.app.state.metrics,
+            "record_usage",
+            result.provider,
+            "completion",
+            result.completion_tokens,
+        )
+        safe_record(
+            request.app.state.metrics,
+            "record_cost",
+            result.provider,
+            float(audit_event.cost_usd),
         )
         current_spend, _ = await budget_store.add_spend(team.id, audit_event.cost_usd)
         response_headers = {

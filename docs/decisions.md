@@ -46,6 +46,7 @@ Format: decision | choice | alternative rejected | reason. Add a row whenever yo
 | 36 | OpenAI-compatible adapters | Use one adapter for Ollama and OpenAI | Maintain separate nearly identical chat-completions clients | Share request, usage, SSE, and error mapping while configuring names, URLs, credentials, and models independently |
 | 37 | Cloud sensitive eligibility | OpenAI and Anthropic are unapproved for SENSITIVE requests unless explicitly approved by environment configuration | Treat redaction as sufficient approval | Keep the fail-closed eligibility rule for external providers |
 | 38 | Provider secrets | Load provider API keys from environment only; examples and Compose defaults stay blank | Commit or embed API keys in config or Compose | Keep credentials out of source, logs, request data, and default configuration |
+| 39 | Metrics endpoint access | Expose `/metrics` without application authentication; labels use only bounded, non-sensitive values, and production deployments must restrict access by network policy or ingress | Require an application API key or admin token | Scraping should not depend on gateway credentials, and metrics must never contain prompt/response text, secrets, PII values, team/key identifiers, or request IDs |
 
 ## Resolved questions (from spec section 21)
 

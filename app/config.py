@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6380/0"
     log_level: str = "INFO"
     environment: str = "production"
+    metrics_enabled: bool = True
     admin_token: str = ""
     mock_control_enabled: bool = False
     audit_queue_size: int = 1000

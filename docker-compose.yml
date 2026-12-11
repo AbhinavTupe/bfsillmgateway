@@ -26,6 +26,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: INFO
       ENVIRONMENT: dev
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
       # Local development only; never enable this in a real deployment.
       MOCK_CONTROL_ENABLED: "true"
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
@@ -54,6 +55,15 @@ services:
       PROVIDER_PREFERENCE: ${PROVIDER_PREFERENCE:-ollama,openai,anthropic,mock-cloud,mock-local}
     ports:
       - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"
+      interval: 5s
+      timeout: 3s
+      retries: 10
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -83,3 +93,34 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      app:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-dev-only-change-me}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./ops/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./ops/grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_started
+
+volumes:
+  prometheus_data:
+  grafana_data:
