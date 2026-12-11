@@ -5,8 +5,13 @@ import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings
 from app.core.resilience import (
     CircuitBreaker,
+    CircuitBreakerRegistry,
     CircuitState,
     execute_with_retries,
     full_jitter_delay,
@@ -79,6 +84,24 @@ def _breaker(clock: FakeClock, threshold: int = 5) -> CircuitBreaker:
     return CircuitBreaker(
         failure_threshold=threshold,
         cooldown_seconds=5,
+        clock=clock.now,
+    )
+
+
+def _rate_breaker(
+    clock: FakeClock,
+    *,
+    window_seconds: int = 10,
+    min_requests: int = 4,
+    failure_rate_threshold: float = 0.5,
+    failure_threshold: int = 100,
+) -> CircuitBreaker:
+    return CircuitBreaker(
+        failure_threshold=failure_threshold,
+        cooldown_seconds=5,
+        window_seconds=window_seconds,
+        min_requests=min_requests,
+        failure_rate_threshold=failure_rate_threshold,
         clock=clock.now,
     )
 
@@ -300,3 +323,234 @@ def test_breaker_opens_and_allows_only_one_concurrent_half_open_probe() -> None:
     assert breaker.acquire()
     breaker.record_success()
     assert breaker.state is CircuitState.CLOSED
+
+
+def test_rate_rule_opens_at_exact_minimum_and_threshold() -> None:
+    clock = FakeClock()
+    breaker = _rate_breaker(clock, min_requests=4, failure_rate_threshold=0.5)
+
+    breaker.record_failure()
+    breaker.record_failure()
+    breaker.record_success()
+    assert breaker.state is CircuitState.CLOSED
+
+    breaker.record_success()
+
+    assert breaker.state is CircuitState.OPEN
+    assert breaker._window_attempts == 4
+    assert breaker._window_failures == 2
+
+
+def test_rate_rule_does_not_open_below_minimum_requests() -> None:
+    breaker = _rate_breaker(FakeClock(), min_requests=4)
+
+    for _ in range(3):
+        breaker.record_failure()
+
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker._window_attempts == 3
+
+
+def test_old_one_second_buckets_expire_from_rolling_window() -> None:
+    clock = FakeClock()
+    breaker = _rate_breaker(
+        clock,
+        window_seconds=3,
+        min_requests=4,
+        failure_rate_threshold=0.75,
+    )
+    breaker.record_failure()
+    breaker.record_failure()
+
+    clock.value = 3
+    breaker.record_failure()
+    breaker.record_failure()
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker._window_attempts == 2
+
+    breaker.record_failure()
+    breaker.record_failure()
+
+    assert breaker.state is CircuitState.OPEN
+    assert breaker._window_attempts == 4
+
+
+def test_successes_dilute_the_rolling_failure_rate() -> None:
+    breaker = _rate_breaker(
+        FakeClock(),
+        min_requests=4,
+        failure_rate_threshold=0.6,
+    )
+    breaker.record_failure()
+    breaker.record_failure()
+    for _ in range(3):
+        breaker.record_success()
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker._window_failures / breaker._window_attempts == 0.4
+
+    for _ in range(3):
+        breaker.record_failure()
+
+    assert breaker.state is CircuitState.OPEN
+
+
+def test_consecutive_failure_rule_still_opens_before_rate_minimum() -> None:
+    breaker = _rate_breaker(
+        FakeClock(),
+        min_requests=20,
+        failure_rate_threshold=0.5,
+        failure_threshold=2,
+    )
+
+    breaker.record_failure()
+    assert breaker.state is CircuitState.CLOSED
+    breaker.record_failure()
+
+    assert breaker.state is CircuitState.OPEN
+
+
+def test_zero_failure_rate_disables_the_rolling_rule() -> None:
+    breaker = _rate_breaker(
+        FakeClock(),
+        min_requests=1,
+        failure_rate_threshold=0,
+        failure_threshold=100,
+    )
+
+    for _ in range(20):
+        breaker.record_failure()
+
+    assert breaker.state is CircuitState.CLOSED
+
+
+def test_calls_skipped_while_open_do_not_count_as_attempts() -> None:
+    breaker = _rate_breaker(
+        FakeClock(),
+        min_requests=1,
+        failure_rate_threshold=0.5,
+        failure_threshold=1,
+    )
+
+    breaker.record_failure()
+    assert breaker.state is CircuitState.OPEN
+    assert not breaker.acquire()
+
+    assert breaker._window_attempts == 1
+    assert breaker._window_failures == 1
+
+
+def test_half_open_probe_success_clears_the_rolling_window() -> None:
+    clock = FakeClock()
+    breaker = _rate_breaker(clock, min_requests=2, failure_rate_threshold=0.5)
+    breaker.record_failure()
+    breaker.record_failure()
+    assert breaker.state is CircuitState.OPEN
+
+    clock.value = 5
+    assert breaker.acquire()
+    breaker.record_success()
+
+    assert breaker.state is CircuitState.CLOSED
+    assert not breaker._failure_buckets
+    assert breaker._window_attempts == 0
+    assert breaker._window_failures == 0
+
+
+def test_half_open_probe_failure_reopens_and_restarts_cooldown() -> None:
+    clock = FakeClock()
+    breaker = _rate_breaker(clock, min_requests=2, failure_rate_threshold=0.5)
+    breaker.record_failure()
+    breaker.record_failure()
+
+    clock.value = 5
+    assert breaker.acquire()
+    breaker.record_failure()
+    assert breaker.state is CircuitState.OPEN
+    assert breaker._window_attempts == 3
+    assert breaker._window_failures == 3
+
+    clock.value = 9.99
+    assert not breaker.acquire()
+    clock.value = 10
+    assert breaker.acquire()
+
+
+def test_rolling_window_updates_are_thread_safe() -> None:
+    breaker = _rate_breaker(
+        FakeClock(),
+        min_requests=1,
+        failure_rate_threshold=1,
+        failure_threshold=2000,
+    )
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(lambda _: breaker.record_success(), range(1000)))
+
+    assert breaker.state is CircuitState.CLOSED
+    assert breaker._window_attempts == 1000
+    assert breaker._window_failures == 0
+    assert len(breaker._failure_buckets) == 1
+
+
+def test_rolling_window_memory_is_bounded_after_long_run() -> None:
+    clock = FakeClock()
+    breaker = _rate_breaker(
+        clock,
+        window_seconds=5,
+        min_requests=100_000,
+        failure_rate_threshold=1,
+        failure_threshold=100_000,
+    )
+
+    for _ in range(10_000):
+        clock.value += 0.1
+        breaker.record_success()
+
+    assert len(breaker._failure_buckets) <= breaker.window_seconds
+    assert 0 < breaker._window_attempts <= 52
+    assert breaker._window_attempts == sum(bucket[1] for bucket in breaker._failure_buckets)
+
+
+def test_registry_passes_rolling_rule_settings_to_breakers() -> None:
+    registry = CircuitBreakerRegistry(
+        failure_threshold=7,
+        cooldown_seconds=8,
+        window_seconds=9,
+        min_requests=10,
+        failure_rate_threshold=0.25,
+    )
+
+    breaker = registry.get("mock-test")
+
+    assert breaker.window_seconds == 9
+    assert breaker.min_requests == 10
+    assert breaker.failure_rate_threshold == 0.25
+
+
+def test_breaker_settings_have_validated_defaults_and_rate_bounds(monkeypatch) -> None:
+    monkeypatch.delenv("BREAKER_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("BREAKER_MIN_REQUESTS", raising=False)
+    monkeypatch.delenv("BREAKER_FAILURE_RATE", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.breaker_window_seconds == 30
+    assert settings.breaker_min_requests == 20
+    assert settings.breaker_failure_rate == 0.5
+    assert Settings(_env_file=None, breaker_failure_rate=0).breaker_failure_rate == 0
+    assert Settings(_env_file=None, breaker_failure_rate=1).breaker_failure_rate == 1
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, breaker_failure_rate=1.01)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, breaker_window_seconds=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, breaker_min_requests=0)
+
+
+def test_breaker_settings_read_environment_variables(monkeypatch) -> None:
+    monkeypatch.setenv("BREAKER_WINDOW_SECONDS", "45")
+    monkeypatch.setenv("BREAKER_MIN_REQUESTS", "25")
+    monkeypatch.setenv("BREAKER_FAILURE_RATE", "0.75")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.breaker_window_seconds == 45
+    assert settings.breaker_min_requests == 25
+    assert settings.breaker_failure_rate == 0.75

@@ -83,6 +83,9 @@ def create_app() -> FastAPI:
     app.state.circuit_breakers = CircuitBreakerRegistry(
         failure_threshold=settings.provider_breaker_failure_threshold,
         cooldown_seconds=settings.provider_breaker_cooldown_seconds,
+        window_seconds=settings.breaker_window_seconds,
+        min_requests=settings.breaker_min_requests,
+        failure_rate_threshold=settings.breaker_failure_rate,
         providers=registry.list(),
         on_state_change=metrics.record_breaker_transition,
     )

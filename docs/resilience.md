@@ -23,28 +23,38 @@ Settings are environment-overridable: `PROVIDER_MAX_ATTEMPTS`,
 `PROVIDER_BACKOFF_BASE_SECONDS`, `PROVIDER_BACKOFF_CAP_SECONDS`,
 `PROVIDER_ATTEMPT_TIMEOUT_SECONDS`, `PROVIDER_REQUEST_DEADLINE_SECONDS`,
 `PROVIDER_BREAKER_FAILURE_THRESHOLD`, and `PROVIDER_BREAKER_COOLDOWN_SECONDS`.
+The rolling breaker rule is configured with `BREAKER_WINDOW_SECONDS` (default 30),
+`BREAKER_MIN_REQUESTS` (default 20), and `BREAKER_FAILURE_RATE` (default 0.5).
 
 ## Circuit breaker
 
 Each provider has an in-memory breaker scoped to one application instance:
 
 ```text
-CLOSED -- configured consecutive failures --> OPEN
+CLOSED -- configured consecutive failures OR rolling failure-rate rule --> OPEN
 OPEN -- cooldown elapsed --> HALF_OPEN
 HALF_OPEN -- one concurrent probe succeeds --> CLOSED
 HALF_OPEN -- that probe fails --> OPEN (cooldown restarts)
 HALF_OPEN -- another concurrent request --> skipped as open
 ```
 
-Defaults are five consecutive failed attempts and a 10-second cooldown. State changes are
-logged; breaker metrics are not currently exposed. The spec's additional rolling failure-rate
-rule is deferred; the implementation uses the configured consecutive-failure threshold.
-Each failed provider attempt counts separately, including a failed retry; a successful attempt
-resets the consecutive-failure count. A request skipped because its breaker is open is not an
-attempt and does not count. With a threshold of 3 and 2 attempts per request, two failed attempts
-in the first request leave the breaker closed, then the first failed attempt in the second
-request opens it. Thus it takes two all-failing requests to open the breaker; the retry in the
-second request is not admitted once the breaker opens.
+Defaults are five consecutive failed attempts, a 10-second cooldown, a 30-second rolling
+window, 20 minimum attempts, and a 0.5 failure-rate threshold. In each one-second bucket, the
+breaker stores only attempt and failure counts. It opens when the rolling window contains at
+least the minimum number of attempts and its failure rate is at least the threshold. Attempts
+are recorded per provider attempt, including retries; successful attempts dilute the rate and
+also reset the consecutive-failure count. Calls skipped while open are not attempts and are
+never counted. At `BREAKER_FAILURE_RATE=0`, the rate rule is disabled. A value of `1.0` opens
+only when every counted attempt in the window failed; values above `1.0` are invalid.
+
+A half-open probe is still exclusive: success closes the breaker and clears the rolling window;
+failure reopens it and restarts the cooldown. The existing `gateway_breaker_state` and
+`gateway_breaker_transitions_total` metrics report state and transitions. Transition labels
+remain bounded to provider and destination state; reasons are not added as labels. With a
+consecutive threshold of 3 and 2 attempts per request, two failed attempts in the first request
+leave the breaker closed, then the first failed attempt in the second request opens it. Thus it
+takes two all-failing requests to open the breaker; the retry in the second request is not
+admitted once the breaker opens.
 
 ## Eligible-only failover
 
@@ -69,7 +79,7 @@ prompt or response text.
 Breaker state is per application instance and is not shared across replicas. The development
 mock-control endpoint can reset a named mock provider's breaker; it is mounted only when
 `MOCK_CONTROL_ENABLED=true`, requires the admin token, and also requires `ENVIRONMENT=dev`.
-There are no breaker metrics yet. Streaming requests use the same eligible candidate list, breaker admission, retry count,
+Streaming requests use the same eligible candidate list, breaker admission, retry count,
 backoff, and status mapping while acquiring the first upstream chunk. Failover is prohibited
 after that first chunk; see [streaming.md](streaming.md) for SSE interruption, disconnect,
 and accounting behavior.

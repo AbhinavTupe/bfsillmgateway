@@ -128,6 +128,12 @@ fall back to cloud or otherwise ineligible providers. Successful calls include
 `X-Gateway-Provider` and `X-Gateway-Attempts`; retry and breaker configuration and status
 mapping are described in [docs/resilience.md](docs/resilience.md).
 
+The breaker opens after the configured consecutive-failure count or when at least
+`BREAKER_MIN_REQUESTS` attempts in the `BREAKER_WINDOW_SECONDS` rolling window fail at or above
+`BREAKER_FAILURE_RATE`. Defaults are 30 seconds, 20 attempts, and 0.5. Set the failure rate to
+`0` to disable the rolling rule; `1.0` requires every counted attempt to fail, and values above
+`1.0` are rejected.
+
 **Warning: never enable mock controls in a real deployment.** They are disabled by default;
 set `MOCK_CONTROL_ENABLED=true` only for local development. The route also requires the admin
 token and `ENVIRONMENT=dev`, and only accepts mock providers. This
@@ -205,6 +211,13 @@ With Docker Compose running, open Grafana at [http://localhost:3000](http://loca
 and Prometheus at [http://localhost:9090](http://localhost:9090). Grafana uses the `admin`
 login and `GRAFANA_ADMIN_PASSWORD`; see [docs/observability.md](docs/observability.md) for
 the dashboard, metrics, and access restrictions.
+
+## Local performance snapshot
+
+On the documented single-laptop mock setup, the three-run median baseline was **46.54 RPS**
+at **138 ms p95**; streaming TTFB was **196 ms p95**. These are local measurements, not
+capacity promises. See [docs/performance.md](docs/performance.md) for all scenarios,
+methodology, safety checks, limitations, and the PowerShell reproduction command.
 
 ## Real providers
 
