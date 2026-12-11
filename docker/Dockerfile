@@ -1,10 +1,12 @@
-FROM python:3.11-slim
+# Bump to the current python:3.11.x-slim tag and verify with a clean image build.
+FROM python:3.11.15-slim
 
 WORKDIR /app
 
+COPY constraints.txt ./
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir -c constraints.txt .
 
 EXPOSE 8000
 

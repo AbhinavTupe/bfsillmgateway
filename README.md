@@ -366,6 +366,14 @@ without Docker. Settings can be overridden with environment variables; `.env.exa
 shows the local defaults. `MOCK_CONTROL_ENABLED=true` and `ENVIRONMENT=dev` are both required
 for the development-only mock-control route.
 
+## Dependencies
+
+`pyproject.toml` defines allowed version ranges; [constraints.txt](constraints.txt) records
+the exact tested runtime and development versions. Regenerate it from fresh Python 3.11 venvs
+on Windows and Linux, merging platform-specific pins and removing editable entries; see
+[CONTRIBUTING.md](CONTRIBUTING.md) for commands. Dependabot opens weekly upgrade PRs, and CI
+must be green before merging.
+
 ## PII detector corpus results
 
 The deterministic synthetic corpus has 25 positive and 25 negative examples per type. Results
