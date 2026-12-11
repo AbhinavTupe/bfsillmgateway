@@ -6,7 +6,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 
 from app.api.admin import router as admin_router
@@ -19,6 +20,7 @@ from app.core.ratelimit import BudgetStore, TokenBucketLimiter
 from app.core.resilience import CircuitBreakerRegistry
 from app.db.session import async_session, engine
 from app.logging_setup import configure_logging
+from app.metrics import ChatMetricsMiddleware, Metrics
 from app.middleware import RequestIdMiddleware
 from app.providers.registry import (
     register_configured_providers,
@@ -67,18 +69,25 @@ def create_app() -> FastAPI:
                         await engine.dispose()
 
     app = FastAPI(title="BFSI LLM Gateway", lifespan=lifespan)
+    metrics = Metrics()
+    app.state.metrics = metrics
     app.state.audit_writer = AuditWriter(
         async_session,
         queue_size=settings.audit_queue_size,
         batch_size=settings.audit_batch_size,
         flush_interval_seconds=settings.audit_flush_interval_seconds,
+        metrics=metrics,
     )
+    for provider in registry.list():
+        metrics.set_breaker_state(provider.name, "closed")
     app.state.circuit_breakers = CircuitBreakerRegistry(
         failure_threshold=settings.provider_breaker_failure_threshold,
         cooldown_seconds=settings.provider_breaker_cooldown_seconds,
         providers=registry.list(),
+        on_state_change=metrics.record_breaker_transition,
     )
     app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(ChatMetricsMiddleware, metrics=metrics)
 
     @app.exception_handler(AuthenticationError)
     async def authentication_error(
@@ -102,6 +111,20 @@ def create_app() -> FastAPI:
     app.include_router(admin_router, prefix="/admin", tags=["admin"])
     if settings.mock_control_enabled:
         app.include_router(mock_control_router, tags=["mock"])
+    if settings.metrics_enabled:
+
+        async def metrics_endpoint() -> Response:
+            return Response(
+                generate_latest(metrics.registry),
+                media_type=CONTENT_TYPE_LATEST,
+            )
+
+        app.add_api_route(
+            "/metrics",
+            metrics_endpoint,
+            methods=["GET"],
+            include_in_schema=False,
+        )
     return app
 
 

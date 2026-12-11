@@ -199,6 +199,13 @@ finally {
 }
 ```
 
+## Observability
+
+With Docker Compose running, open Grafana at [http://localhost:3000](http://localhost:3000)
+and Prometheus at [http://localhost:9090](http://localhost:9090). Grafana uses the `admin`
+login and `GRAFANA_ADMIN_PASSWORD`; see [docs/observability.md](docs/observability.md) for
+the dashboard, metrics, and access restrictions.
+
 ## Real providers
 
 Real providers are disabled or absent by default; mock routing remains available without keys.

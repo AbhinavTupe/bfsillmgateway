@@ -26,6 +26,7 @@ class ProviderExecution:
     admitted: bool
     deadline_exceeded: bool = False
     timed_out: bool = False
+    attempt_results: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class StreamExecution:
     admitted: bool
     deadline_exceeded: bool = False
     timed_out: bool = False
+    attempt_results: tuple[str, ...] = ()
 
 
 async def execute_with_retries(
@@ -67,6 +69,7 @@ async def execute_with_retries(
         return ProviderExecution(None, None, 0, False)
 
     attempts = 0
+    attempt_results: list[str] = []
     try:
         while attempts < max_attempts:
             remaining = deadline - clock()
@@ -77,6 +80,7 @@ async def execute_with_retries(
                     attempts,
                     True,
                     deadline_exceeded=True,
+                    attempt_results=tuple(attempt_results),
                 )
 
             attempts += 1
@@ -98,18 +102,54 @@ async def execute_with_retries(
 
             if failure is None:
                 breaker.record_success()
-                return ProviderExecution(result, None, attempts, True)
+                attempt_results.append("ok")
+                return ProviderExecution(
+                    result,
+                    None,
+                    attempts,
+                    True,
+                    attempt_results=tuple(attempt_results),
+                )
 
             breaker.record_failure()
+            attempt_results.append(
+                "timeout"
+                if timed_out
+                else (
+                    "retryable_error"
+                    if is_retryable_provider_error(failure)
+                    else "fatal_error"
+                )
+            )
             if not is_retryable_provider_error(failure):
-                return ProviderExecution(None, failure, attempts, True, timed_out=timed_out)
+                return ProviderExecution(
+                    None,
+                    failure,
+                    attempts,
+                    True,
+                    timed_out=timed_out,
+                    attempt_results=tuple(attempt_results),
+                )
             if attempts >= max_attempts or breaker.state is CircuitState.OPEN:
-                return ProviderExecution(None, failure, attempts, True, timed_out=timed_out)
+                return ProviderExecution(
+                    None,
+                    failure,
+                    attempts,
+                    True,
+                    timed_out=timed_out,
+                    attempt_results=tuple(attempt_results),
+                )
 
             remaining = deadline - clock()
             if remaining <= 0:
                 return ProviderExecution(
-                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                    None,
+                    failure,
+                    attempts,
+                    True,
+                    deadline_exceeded=True,
+                    timed_out=timed_out,
+                    attempt_results=tuple(attempt_results),
                 )
             jitter = full_jitter_delay(
                 base_seconds=backoff_base_seconds,
@@ -121,15 +161,33 @@ async def execute_with_retries(
             if delay >= remaining:
                 await sleep(remaining)
                 return ProviderExecution(
-                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                    None,
+                    failure,
+                    attempts,
+                    True,
+                    deadline_exceeded=True,
+                    timed_out=timed_out,
+                    attempt_results=tuple(attempt_results),
                 )
             await sleep(delay)
             if clock() >= deadline:
                 return ProviderExecution(
-                    None, failure, attempts, True, deadline_exceeded=True, timed_out=timed_out
+                    None,
+                    failure,
+                    attempts,
+                    True,
+                    deadline_exceeded=True,
+                    timed_out=timed_out,
+                    attempt_results=tuple(attempt_results),
                 )
 
-        return ProviderExecution(None, None, attempts, True)
+        return ProviderExecution(
+            None,
+            None,
+            attempts,
+            True,
+            attempt_results=tuple(attempt_results),
+        )
     except asyncio.CancelledError:
         breaker.abandon()
         raise
@@ -163,6 +221,7 @@ async def execute_stream_with_retries(
         return StreamExecution(None, None, None, 0, False)
 
     attempts = 0
+    attempt_results: list[str] = []
     while attempts < max_attempts:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -174,6 +233,7 @@ async def execute_stream_with_retries(
                 True,
                 deadline_exceeded=True,
                 timed_out=True,
+                attempt_results=tuple(attempt_results),
             )
 
         attempts += 1
@@ -184,7 +244,15 @@ async def execute_stream_with_retries(
                 anext(iterator),
                 timeout=min(per_attempt_timeout_seconds, remaining),
             )
-            return StreamExecution(iterator, first_chunk, None, attempts, True)
+            attempt_results.append("ok")
+            return StreamExecution(
+                iterator,
+                first_chunk,
+                None,
+                attempts,
+                True,
+                attempt_results=tuple(attempt_results),
+            )
         except asyncio.CancelledError:
             breaker.abandon()
             raise
@@ -215,10 +283,35 @@ async def execute_stream_with_retries(
                     pass
 
         breaker.record_failure()
+        attempt_results.append(
+            "timeout"
+            if timed_out
+            else (
+                "retryable_error"
+                if is_retryable_provider_error(failure)
+                else "fatal_error"
+            )
+        )
         if not is_retryable_provider_error(failure):
-            return StreamExecution(None, None, failure, attempts, True, timed_out=timed_out)
+            return StreamExecution(
+                None,
+                None,
+                failure,
+                attempts,
+                True,
+                timed_out=timed_out,
+                attempt_results=tuple(attempt_results),
+            )
         if attempts >= max_attempts or breaker.state is CircuitState.OPEN:
-            return StreamExecution(None, None, failure, attempts, True, timed_out=timed_out)
+            return StreamExecution(
+                None,
+                None,
+                failure,
+                attempts,
+                True,
+                timed_out=timed_out,
+                attempt_results=tuple(attempt_results),
+            )
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -230,6 +323,7 @@ async def execute_stream_with_retries(
                 True,
                 deadline_exceeded=True,
                 timed_out=timed_out,
+                attempt_results=tuple(attempt_results),
             )
         jitter = full_jitter_delay(
             base_seconds=backoff_base_seconds,
@@ -247,10 +341,18 @@ async def execute_stream_with_retries(
                 True,
                 deadline_exceeded=True,
                 timed_out=timed_out,
+                attempt_results=tuple(attempt_results),
             )
         await asyncio.sleep(delay)
 
-    return StreamExecution(None, None, None, attempts, True)
+    return StreamExecution(
+        None,
+        None,
+        None,
+        attempts,
+        True,
+        attempt_results=tuple(attempt_results),
+    )
 
 
 def is_retryable_provider_error(error: ProviderError) -> bool:

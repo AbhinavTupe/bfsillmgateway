@@ -1,5 +1,6 @@
 """Sensitivity classification and provider eligibility rules."""
 
+from collections.abc import Callable
 from enum import Enum
 
 from app.config import get_settings
@@ -17,6 +18,7 @@ def eligible_providers(
     sensitivity: Sensitivity,
     registry: ProviderRegistry,
     breakers: CircuitBreakerRegistry | None = None,
+    on_breaker_open: Callable[[Provider], None] | None = None,
 ) -> list[Provider]:
     """Return enabled providers in deterministic order for the requested sensitivity."""
     candidates = registry.list()
@@ -40,9 +42,13 @@ def eligible_providers(
             ),
         )
     ]
-    return [
-        provider
-        for provider in ordered
-        if provider.enabled
-        and (breakers is None or not breakers.is_open(provider.name))
-    ]
+    eligible: list[Provider] = []
+    for provider in ordered:
+        if not provider.enabled:
+            continue
+        if breakers is not None and breakers.is_open(provider.name):
+            if on_breaker_open is not None:
+                on_breaker_open(provider)
+            continue
+        eligible.append(provider)
+    return eligible

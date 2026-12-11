@@ -25,6 +25,7 @@ class CircuitBreaker:
         cooldown_seconds: float,
         clock: Callable[[], float] = time.monotonic,
         provider_name: str = "unknown",
+        on_state_change: Callable[[str, CircuitState], None] | None = None,
     ) -> None:
         if failure_threshold < 1 or cooldown_seconds <= 0:
             raise ValueError("Circuit-breaker settings must be positive")
@@ -32,6 +33,7 @@ class CircuitBreaker:
         self.cooldown_seconds = cooldown_seconds
         self._clock = clock
         self._provider_name = provider_name
+        self._on_state_change = on_state_change
         self._lock = threading.Lock()
         self._state = CircuitState.CLOSED
         self._consecutive_failures = 0
@@ -116,6 +118,11 @@ class CircuitBreaker:
                 "provider.circuit_breaker.state_changed",
                 extra={"provider": self._provider_name, "state": current.value},
             )
+            if self._on_state_change is not None:
+                try:
+                    self._on_state_change(self._provider_name, current)
+                except Exception:
+                    logger.warning("Circuit-breaker state hook failed")
 
 
 class CircuitBreakerRegistry:
@@ -128,11 +135,13 @@ class CircuitBreakerRegistry:
         cooldown_seconds: float,
         clock: Callable[[], float] = time.monotonic,
         providers: Iterable[Provider] = (),
+        on_state_change: Callable[[str, CircuitState], None] | None = None,
     ) -> None:
         self._settings = {
             "failure_threshold": failure_threshold,
             "cooldown_seconds": cooldown_seconds,
             "clock": clock,
+            "on_state_change": on_state_change,
         }
         self._lock = threading.Lock()
         self._breakers = {
