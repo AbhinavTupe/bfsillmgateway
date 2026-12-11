@@ -1,5 +1,5 @@
 # Bump to the current python:3.11.x-slim tag and verify with a clean image build.
-FROM python:3.11.15-slim
+FROM python:3.15.0-slim
 
 WORKDIR /app
 
