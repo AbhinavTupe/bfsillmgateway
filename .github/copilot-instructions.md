@@ -30,6 +30,7 @@ It is an MVP demonstrating regulated-gateway fundamentals, not a production-cert
 - Provider secrets come only from environment variables or Docker secrets; never log or store them in the database.
 
 ## Conventions
+- Use Python 3.11+.
 - Use async/await end to end.
 - Keep dependencies flowing routes -> services -> repositories.
 - Keep Ruff clean and add tests with every feature.

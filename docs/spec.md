@@ -462,7 +462,7 @@ bfsillmgateway/
   scripts/          create_team.py  seed.py  export_audit.py
   docs/             spec.md  decisions.md  interfaces.md  architecture.md  runbook.md
   docker/           Dockerfile
-  docker-compose.yml  Makefile  pyproject.toml  CLAUDE.md  README.md  .env.example
+  docker-compose.yml  Makefile  pyproject.toml  .github/copilot-instructions.md  README.md  .env.example
   .github/          workflows/ci.yml  pull_request_template.md
 ```
 
@@ -547,7 +547,7 @@ Suggested split: **A** = auth, providers, fallback/retry/breaker, streaming, loa
 ## 19. Plan and definition of done
 
 ### Day 1 (one person)
-Skeleton, compose with Postgres and Redis, `/health/*`, request ID, logging, CI, `CLAUDE.md`, PR template, `docs/interfaces.md` placeholders.
+Skeleton, compose with Postgres and Redis, `/health/*`, request ID, logging, CI, `.github/copilot-instructions.md`, PR template, `docs/interfaces.md` placeholders.
 Done when: `docker compose up` gives ready=200; CI green on a PR; both contributors can clone and run.
 
 ### Week 1: foundation and the happy path
