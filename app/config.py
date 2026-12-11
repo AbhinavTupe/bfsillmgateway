@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     provider_request_deadline_seconds: float = Field(default=30.0, gt=0)
     provider_breaker_failure_threshold: int = Field(default=5, ge=1)
     provider_breaker_cooldown_seconds: float = Field(default=10.0, gt=0)
+    breaker_window_seconds: int = Field(default=30, ge=1)
+    breaker_min_requests: int = Field(default=20, ge=1)
+    breaker_failure_rate: float = Field(default=0.5, ge=0, le=1)
     stream_idle_timeout_seconds: float = Field(default=30.0, gt=0)
     mock_stream_chunk_size: int = Field(default=12, ge=1)
     ollama_enabled: bool = False
