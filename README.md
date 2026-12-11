@@ -2,6 +2,31 @@ BFSI LLM Gateway is an async FastAPI skeleton for a privacy-conscious LLM gatewa
 It includes team-scoped API keys, health checks, request IDs, structured logs, and local
 Postgres/Redis services.
 
+See [Known limits](docs/known-limits.md) for a plain-language summary of current limitations.
+
+## Why this gateway?
+
+- Sensitivity-aware routing never fails over to a cloud provider for SENSITIVE requests.
+- Metadata-only audit events can be exported as CSV.
+- PII handling and audit writes fail closed rather than forwarding unchecked data or serving
+  requests without an audit record.
+
+## Request architecture
+
+```mermaid
+flowchart TD
+    A[Request ID] --> B[Authentication]
+    B --> C[Rate Limit]
+    C --> D[Budget Check]
+    D --> E[Injection Check]
+    E --> F[PII Redact]
+    F --> G[Classify]
+    G --> H[Sensitivity Route]
+    H --> I[Execute Retry Breaker]
+    I --> J[Respond JSON SSE]
+    J --> K[Audit Metrics]
+```
+
 ## Run with Docker Compose (PowerShell)
 
 Set `ADMIN_TOKEN` in your local environment before starting the stack. Compose waits for
